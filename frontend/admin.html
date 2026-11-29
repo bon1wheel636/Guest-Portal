@@ -1512,8 +1512,18 @@
                   : `<span class="admin-photo-event-label">Event: ${escapeHtml(formatEventLabel(eventName))}</span><br>`;
                 meta.innerHTML = `${eventLine}<strong>${escapeHtml(file.name)}</strong><br><span>${formatBytes(file.size)}</span><br><small>${escapeHtml(file.uploadedAt ? new Date(file.uploadedAt).toLocaleString() : 'Upload time unavailable')}</small>`;
 
+                const fileDownloadBtn = document.createElement('button');
+                fileDownloadBtn.type = 'button';
+                fileDownloadBtn.textContent = 'Download file';
+                fileDownloadBtn.addEventListener('click', () => {
+                  const path = file.url.startsWith('/') ? file.url : new URL(file.url, window.location.origin).pathname;
+                  const sep = path.includes('?') ? '&' : '?';
+                  downloadFile(`${path}${sep}download=1`, file.name);
+                });
+
                 fileCard.appendChild(preview);
                 fileCard.appendChild(meta);
+                fileCard.appendChild(fileDownloadBtn);
                 fileGrid.appendChild(fileCard);
               });
               div.appendChild(fileGrid);
@@ -1539,8 +1549,22 @@
       }
     }
 
+    function sameOriginPath(url) {
+      if (!url || url.startsWith('/')) return url;
+      try {
+        const parsed = new URL(url, window.location.origin);
+        if (parsed.origin !== window.location.origin) {
+          throw new Error('refusing cross-origin download');
+        }
+        return `${parsed.pathname}${parsed.search}`;
+      } catch (err) {
+        throw new Error('Invalid download URL');
+      }
+    }
+
     async function downloadFile(url, filename) {
-      const res = await authFetch(url);
+      const path = sameOriginPath(url);
+      const res = await authFetch(path);
       if (!res.ok) {
         alert('Download failed: ' + await res.text());
         return;

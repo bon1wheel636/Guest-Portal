@@ -134,6 +134,14 @@ All notable changes to this project will be documented here.
 
 ---
 
+## [1.3.1] - 2026-11-28
+
+### Fixed
+- Chrome **Insecure download blocked** behind HTTPS reverse proxies: trust one private-network proxy hop (`trust proxy`), keep upload/download URLs relative, serve attachment downloads with `Content-Disposition` and `X-Content-Type-Options: nosniff`, and route admin per-file saves through same-origin `fetch` → blob instead of navigation to a downgraded `http://` origin.
+- QR and device-link URLs upgrade a stored `http://` **Public portal URL** to `https://` when the incoming request is HTTPS (for example when the admin saved the internal Node listener address but guests use the NPM hostname).
+
+---
+
 ## [v1.3.0] - Persistent Guest Sessions & Device Linking
 
 ### Added

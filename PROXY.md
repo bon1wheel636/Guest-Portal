@@ -12,6 +12,8 @@ Create a Proxy Host with these generic settings:
 - Scheme: `http`
 - Forward Hostname / IP: the Guest Portal LXC IP
 - Forward Port: `3000`
+
+Nginx Proxy Manager forwards **`X-Forwarded-Proto`** and **`Host`** by default. Guest Portal trusts one hop from private-network proxies (`trust proxy`) so generated links and session cookies match the HTTPS hostname guests use. You usually do not need a custom header block for those two fields. If downloads or QR links ever show an `http://` origin while the page is `https://`, open **Deployment Status** in admin and confirm **HTTPS detected**; then verify NPM is proxying to port `3000` with HTTPS termination on the proxy host.
 - Cache Assets: off
 - Block Common Exploits: on
 - Websockets Support: on
