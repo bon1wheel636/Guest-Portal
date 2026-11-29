@@ -562,8 +562,13 @@
           const result = await res.json();
           document.getElementById('linkCode').textContent = result.code;
           document.getElementById('linkCodeQr').innerHTML = result.qrSvg || '';
-          document.getElementById('linkCodeUrl').innerHTML = result.linkUrl
-            ? `Or open <a href="${escapeHtml(result.linkUrl)}">${escapeHtml(result.linkUrl)}</a> on another device.`
+          const linkHref = result.linkPath || (
+            result.linkUrl && result.linkUrl.startsWith('/')
+              ? result.linkUrl
+              : (result.linkUrl ? result.linkUrl.replace(/^https?:\/\/[^/]+/, '') || '/' : '')
+          );
+          document.getElementById('linkCodeUrl').innerHTML = linkHref
+            ? `Or open <a href="${escapeHtml(linkHref)}">${escapeHtml(result.linkUrl || (window.location.origin + linkHref))}</a> on another device.`
             : '';
           const expiryEl = document.getElementById('linkCodeExpiry');
           expiryEl.textContent = result.expiresIn

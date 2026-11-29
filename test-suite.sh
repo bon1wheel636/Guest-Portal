@@ -529,6 +529,65 @@ test_portal_url_setting() {
     fi
 }
 
+test_public_base_url_https_forwarded() {
+    require_admin_creds "HTTPS forwarded public base URL" || return
+    if [[ -z "$ADMIN_GUEST_ID" ]]; then
+        skip "HTTPS forwarded public base URL (needs admin guest id)"
+        return
+    fi
+    local response=$(curl -s -u "$ADMIN_USER:$ADMIN_PASS" -X POST \
+        "$BASE_URL/admin-api/guest-sessions/$ADMIN_GUEST_ID/link-code" \
+        -H "X-Forwarded-Proto: https" \
+        -H "Host: guestportal.example.test")
+    if [[ "$response" == *'"linkUrl":"https://guestportal.example.test/?linkCode='* ]] \
+        && [[ "$response" == *'"linkPath":"/?linkCode='* ]]; then
+        pass "Forwarded HTTPS builds https link URLs"
+    else
+        fail "Forwarded HTTPS builds https link URLs" "https linkUrl + relative linkPath" "$response"
+    fi
+}
+
+test_admin_upload_urls_relative() {
+    require_admin_creds "Admin upload URLs stay relative" || return
+    local response=$(admin_curl "$BASE_URL/admin-api/uploads")
+    if echo "$response" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for folder in data.get("folders", []):
+    for file in folder.get("files", []):
+        url = file.get("url") or ""
+        if url.startswith("http://") or url.startswith("https://"):
+            raise SystemExit(1)
+if not data.get("folders"):
+    raise SystemExit(2)
+sys.exit(0)
+'; then
+        pass "Admin upload file URLs are relative"
+    elif [[ "$?" == "2" ]]; then
+        skip "Admin upload file URLs are relative (no upload folders yet)"
+    else
+        fail "Admin upload file URLs are relative" "paths starting with /" "$response"
+    fi
+}
+
+test_guest_download_attachment_headers() {
+    if [[ -z "$GUEST_TOKEN" ]] || [[ -z "$GUEST_UPLOAD_EVENT_SLUG" ]] || [[ -z "$GUEST_UPLOAD_FILENAME" ]]; then
+        skip "Guest download attachment headers (needs guest upload)"
+        return
+    fi
+    local encoded_slug=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$GUEST_UPLOAD_EVENT_SLUG'))")
+    local encoded_name=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$GUEST_UPLOAD_FILENAME'))")
+    local headers=$(curl -s -D - -o /dev/null \
+        "$BASE_URL/guest/uploads/$encoded_slug/$encoded_name?download=1" \
+        -H "X-Guest-Token: $GUEST_TOKEN")
+    if echo "$headers" | grep -qi 'content-disposition:.*attachment' \
+        && echo "$headers" | grep -qi 'x-content-type-options:.*nosniff'; then
+        pass "Guest download uses attachment and nosniff"
+    else
+        fail "Guest download uses attachment and nosniff" "Content-Disposition attachment + X-Content-Type-Options nosniff" "$headers"
+    fi
+}
+
 test_link_code_expiration_setting() {
     require_admin_creds "Link code expiration setting" || return
     local set_response=$(admin_curl -X POST "$BASE_URL/admin-api/session-expiration" \
@@ -2745,6 +2804,12 @@ test_unifi_api_client() {
 }
 
 test_dashboard_proxy_rules() {
+    if node scripts/test-request-origin.js >/tmp/request-origin-test.log 2>&1; then
+        pass "Request origin / proxy URL helpers"
+    else
+        fail "Request origin / proxy URL helpers" "PASS from scripts/test-request-origin.js" "$(cat /tmp/request-origin-test.log 2>/dev/null)"
+    fi
+
     if node scripts/test-dashboard-proxy.js >/tmp/dashboard-proxy-test.log 2>&1; then
         pass "Dashboard proxy path rules"
     else
@@ -3191,12 +3256,14 @@ test_admin_login_invalid
 test_admin_sign_out
 test_deployment_status
 test_portal_url_setting
+test_admin_upload_urls_relative
 test_link_code_expiration_setting
 test_list_guest_history
 test_admin_register_guest
 test_update_guest_room
 test_clear_guest_devices
 test_admin_guest_link_code_qr
+test_public_base_url_https_forwarded
 test_csv_exports
 test_checkout_admin_guest
 test_remove_guest_history
@@ -3208,6 +3275,7 @@ test_upload_requires_token
 test_upload_rejects_code
 test_validate_returning_device
 test_guest_uploads_list
+test_guest_download_attachment_headers
 test_guest_link_code_qr
 test_device_link_code_not_consumed_by_legacy_session_get
 test_admin_uploads_metadata

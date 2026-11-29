@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](https://github.com/bon1wheel636/guest-portal/releases/tag/v1.3.0)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/bon1wheel636/guest-portal/releases/tag/v1.3.1)
 
 ---
 
@@ -130,6 +130,7 @@ bash setup.sh
 - Guest uploads require an active guest token before files are accepted
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
 - Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability
+- HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
 - Session codes are one-time and time-limited
 - Guest tokens for persistent sessions with expiration dates
 - HTTPS support with TLS 1.2+, HSTS, and security headers (via nginx config)
@@ -191,8 +192,10 @@ Guest uploads are intentionally limited to photos, videos, HEIC/HEIF phone image
 ### Photo Management
 From the admin panel **Guest Photos** section:
 - **Browse** uploaded folders with file counts, sizes, timestamps, and image previews
-- **Download** individual folders or all photos as a `.zip`
+- **Download** individual files (same-origin fetch, safe behind HTTPS), a folder, or all photos as a `.zip`
 - **Delete** individual folders or all photos after backing up
+
+Behind Nginx Proxy Manager or another TLS-terminating proxy, set **Public portal URL** to your HTTPS guest hostname (not the internal `http://` Node address) so QR links and handoffs stay on `https://`. NPM forwards `X-Forwarded-Proto` by default; confirm **HTTPS detected** on **Deployment Status** after proxy changes.
 
 Admin guest records can also be exported as CSV from the **Guests** tab:
 - Active guest sessions

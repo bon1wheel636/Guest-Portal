@@ -30,7 +30,18 @@ const {
   handleDashboardRequest,
   handleDashboardUpgrade
 } = require('./dashboard-proxy');
+const {
+  publicBaseUrl: resolvePublicBaseUrl,
+  browserHandoffPath,
+  linkCodePath
+} = require('./request-origin');
 const app = express();
+
+// Behind Nginx Proxy Manager (or similar) the Node listener is plain HTTP. Trust
+// one hop from loopback or private LAN addresses so req.protocol and req.secure
+// match the guest's HTTPS URL when X-Forwarded-Proto is set. Do not expose :3000
+// directly to the internet; only the reverse proxy should reach this port.
+app.set('trust proxy', ['loopback', 'uniquelocal']);
 
 // ─── Constants & Data Loading ───────────────────────────────────────────────
 
@@ -323,7 +334,9 @@ function createBrowserHandoff(token, guest) {
 }
 
 function browserHandoffUrl(req, code) {
-  return `${publicBaseUrl(req)}/guest/continue/${code}?c=${encodeURIComponent(code)}`;
+  const relative = browserHandoffPath(code);
+  const base = publicBaseUrl(req);
+  return base ? `${base}${relative}` : relative;
 }
 
 function sessionCodeKey(code) {
@@ -1321,12 +1334,56 @@ function resolveLegacyGuestUploadFile(guestId, filename) {
 }
 
 function publicBaseUrl(req) {
-  if (config.portalPublicUrl) {
-    return config.portalPublicUrl;
+  return resolvePublicBaseUrl(req, config.portalPublicUrl || '');
+}
+
+const MIME_BY_UPLOAD_EXT = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.zip': 'application/zip'
+};
+
+function safeAttachmentFilename(name) {
+  const base = path.basename(String(name || 'download'));
+  const cleaned = base.replace(/[^\w.\- ()[\]]+/g, '_').replace(/"/g, '');
+  return cleaned || 'download';
+}
+
+function contentTypeForUpload(filename) {
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  return MIME_BY_UPLOAD_EXT[ext] || 'application/octet-stream';
+}
+
+function setDownloadResponseHeaders(res, filename, contentType) {
+  const safeName = safeAttachmentFilename(filename);
+  res.setHeader('Content-Type', contentType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+
+function sendGuestUploadFile(res, filePath, options = {}) {
+  const filename = path.basename(filePath);
+  const type = contentTypeForUpload(filename);
+  if (options.attachment) {
+    setDownloadResponseHeaders(res, filename, type);
+  } else {
+    res.setHeader('Content-Type', type);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
   }
-  const proto = (req.get('X-Forwarded-Proto') || req.protocol || 'http').split(',')[0].trim();
-  const host = (req.get('X-Forwarded-Host') || req.get('Host') || '').split(',')[0].trim();
-  return `${proto}://${host}`;
+  res.sendFile(filePath, { dotfiles: 'deny' }, err => {
+    if (!err) return;
+    if (!res.headersSent) {
+      res.status(err.statusCode === 404 ? 404 : 500).send(err.code === 'ENOENT' ? 'File not found' : 'Failed to send file');
+    }
+  });
 }
 
 function normalizePortalPublicUrl(rawUrl) {
@@ -1371,8 +1428,7 @@ function sendCsv(res, filename, columns, rows) {
   const header = columns.map(column => csvEscape(column.header)).join(',');
   const body = rows.map(row => columns.map(column => csvEscape(row[column.key])).join(',')).join('\n');
   const csv = `${header}\n${body}${body ? '\n' : ''}`;
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  setDownloadResponseHeaders(res, filename, 'text/csv; charset=utf-8');
   res.send(csv);
 }
 
@@ -2251,7 +2307,8 @@ app.post('/register', (req, res) => {
     stored.unifiClientMac = clientMac;
     saveGuestTokens();
     continueCode = createBrowserHandoff(registration.token, stored);
-    browserUrl = browserHandoffUrl(req, continueCode);
+    // Relative path keeps captive-browser handoff on the same HTTPS origin as the page.
+    browserUrl = browserHandoffPath(continueCode);
   }
 
   res.json({
@@ -2328,7 +2385,8 @@ app.post('/guest/link-code', async (req, res) => {
   };
   saveSessions();
 
-  const linkUrl = `${publicBaseUrl(req)}/?linkCode=${encodeURIComponent(linkCode)}`;
+  const linkPath = linkCodePath(linkCode);
+  const linkUrl = publicBaseUrl(req) ? `${publicBaseUrl(req)}${linkPath}` : linkPath;
   const expiresIn = formatExpirationLabel(expirationMinutes);
   try {
     const qrSvg = await QRCode.toString(linkUrl, {
@@ -2337,10 +2395,10 @@ app.post('/guest/link-code', async (req, res) => {
       margin: 1,
       width: 180
     });
-    res.json({ code: linkCode, linkUrl, qrSvg, expiresIn, expiresAt: expires });
+    res.json({ code: linkCode, linkUrl, linkPath, qrSvg, expiresIn, expiresAt: expires });
   } catch (err) {
     console.error('Failed to generate link QR:', err);
-    res.json({ code: linkCode, linkUrl, expiresIn, expiresAt: expires });
+    res.json({ code: linkCode, linkUrl, linkPath, expiresIn, expiresAt: expires });
   }
 });
 
@@ -2449,7 +2507,7 @@ app.get('/guest/uploads/:eventSlug/:filename', validateGuestUploadToken, require
   if (!filePath) {
     return res.status(404).send('File not found');
   }
-  res.sendFile(filePath);
+  sendGuestUploadFile(res, filePath, { attachment: req.query.download === '1' });
 });
 
 app.delete('/guest/uploads/:eventSlug/:filename', validateGuestUploadToken, requireGuestPermission('deleteOwnPhotos'), (req, res) => {
@@ -2525,7 +2583,7 @@ app.get('/guest/uploads/:filename', validateGuestUploadToken, requireGuestPermis
     return res.status(404).send('File not found');
   }
   res.set('Deprecation', 'true');
-  res.sendFile(result.path);
+  sendGuestUploadFile(res, result.path, { attachment: req.query.download === '1' });
 });
 
 app.delete('/guest/uploads/:filename', validateGuestUploadToken, requireGuestPermission('deleteOwnPhotos'), (req, res) => {
@@ -2681,7 +2739,17 @@ app.delete('/admin-api/rooms/:name', authMiddleware, (req, res) => {
 });
 
 app.use('/admin/uploads', authMiddleware, (req, res, next) => {
-  express.static(getUploadsDir())(req, res, next);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const basename = req.path ? path.basename(decodeURIComponent(req.path)) : '';
+  if (basename && basename !== '.' && basename !== '..') {
+    const type = contentTypeForUpload(basename);
+    if (req.query.download === '1') {
+      setDownloadResponseHeaders(res, basename, type);
+    } else if (type !== 'application/octet-stream') {
+      res.setHeader('Content-Type', type);
+    }
+  }
+  express.static(getUploadsDir(), { dotfiles: 'deny' })(req, res, next);
 });
 
 // Upload path configuration
@@ -2783,8 +2851,7 @@ app.get('/admin-api/uploads/download/:folder', authMiddleware, (req, res) => {
     return res.status(404).send('Folder not found');
   }
 
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="${folderName}.zip"`);
+  setDownloadResponseHeaders(res, `${folderName}.zip`, 'application/zip');
 
   const archive = archiver('zip', { zlib: { level: 5 } });
   archive.on('error', err => {
@@ -2811,8 +2878,7 @@ app.get('/admin-api/uploads/download-all', authMiddleware, (req, res) => {
   }
 
   const date = new Date().toISOString().split('T')[0];
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="guest-photos-${date}.zip"`);
+  setDownloadResponseHeaders(res, `guest-photos-${date}.zip`, 'application/zip');
 
   const archive = archiver('zip', { zlib: { level: 5 } });
   archive.on('error', err => {
@@ -3026,7 +3092,8 @@ app.post('/admin-api/guest-sessions/:guestId/link-code', authMiddleware, async (
   };
   saveSessions();
 
-  const linkUrl = `${publicBaseUrl(req)}/?linkCode=${encodeURIComponent(linkCode)}`;
+  const linkPath = linkCodePath(linkCode);
+  const linkUrl = publicBaseUrl(req) ? `${publicBaseUrl(req)}${linkPath}` : linkPath;
   const expiresIn = formatExpirationLabel(expirationMinutes);
   try {
     const qrSvg = await QRCode.toString(linkUrl, {
@@ -3035,10 +3102,10 @@ app.post('/admin-api/guest-sessions/:guestId/link-code', authMiddleware, async (
       margin: 1,
       width: 180
     });
-    res.json({ code: linkCode, linkUrl, qrSvg, expiresIn, expiresAt: expires });
+    res.json({ code: linkCode, linkUrl, linkPath, qrSvg, expiresIn, expiresAt: expires });
   } catch (err) {
     console.error('Failed to generate admin link QR:', err);
-    res.json({ code: linkCode, linkUrl, expiresIn, expiresAt: expires });
+    res.json({ code: linkCode, linkUrl, linkPath, expiresIn, expiresAt: expires });
   }
 });
 

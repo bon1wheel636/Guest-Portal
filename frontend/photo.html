@@ -79,13 +79,14 @@
       previewUrls.length = 0;
     }
 
-    function guestUploadPath(file) {
+    function guestUploadPath(file, download = false) {
       const slug = file.eventSlug || 'General';
-      return `/guest/uploads/${encodeURIComponent(slug)}/${encodeURIComponent(file.name)}`;
+      const base = `/guest/uploads/${encodeURIComponent(slug)}/${encodeURIComponent(file.name)}`;
+      return download ? `${base}?download=1` : base;
     }
 
-    async function fetchGuestFile(file) {
-      const res = await fetch(guestUploadPath(file), {
+    async function fetchGuestFile(file, forDownload = false) {
+      const res = await fetch(guestUploadPath(file, forDownload), {
         headers: { 'X-Guest-Token': guestToken }
       });
       if (!res.ok) {
@@ -285,7 +286,7 @@
           downloadBtn.textContent = 'Download';
           downloadBtn.addEventListener('click', async () => {
             try {
-              const blob = await fetchGuestFile(file);
+              const blob = await fetchGuestFile(file, true);
               const url = URL.createObjectURL(blob);
               const link = document.createElement('a');
               link.href = url;
