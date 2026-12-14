@@ -531,7 +531,7 @@ gp_valid_source_url() {
 
 gp_valid_branch() {
   local branch="$1"
-  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ "$branch" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ ]] || return 1
   [[ "$branch" != *..* ]] || return 1
   return 0
 }
@@ -586,25 +586,13 @@ branch=${branch}"
   printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
 }
 
-# One-time root-side move of a 1.4.0 pre-release record out of
-# /etc/guest-portal, which the service user owns. The values are validated
-# again. The old file is removed once its values are recorded. It is never
-# read after that, and never read when the new record exists.
-gp_migrate_legacy_source_conf() {
-  local legacy url branch
-  gp_is_root || return 0
+# 1.3.2 never wrote /etc/guest-portal/source.conf, and the service user owns
+# that directory. A file there is never read or adopted. Warn so it gets noticed.
+gp_warn_legacy_source_conf() {
+  local legacy
   legacy="$(gp_legacy_source_conf)"
-  [[ -e "$(gp_source_conf)" || -L "$(gp_source_conf)" ]] && return 0
-  [[ -f "$legacy" && ! -L "$legacy" && ! -L "$(dirname "$legacy")" ]] || return 0
-  url="$(grep -E '^url=' "$legacy" | tail -n 1 || true)"
-  url="${url#url=}"
-  branch="$(grep -E '^branch=' "$legacy" | tail -n 1 || true)"
-  branch="${branch#branch=}"
-  if gp_write_source_conf "$url" "$branch"; then
-    rm -f "$legacy"
-    log "Moved the recorded source to $(gp_source_conf)."
-  else
-    warn "The old ${legacy} is invalid and was ignored. Run: updateguest set-source <url> <branch>"
+  if [[ -e "$legacy" || -L "$legacy" ]]; then
+    warn "Ignoring ${legacy}: it is not a trusted source. Run: updateguest set-source <url> <branch>"
   fi
   return 0
 }
@@ -1045,7 +1033,7 @@ require_root() {
     log "Error: updateguest must be run as root inside the Guest Portal container."
     exit 1
   fi
-  gp_migrate_legacy_source_conf
+  gp_warn_legacy_source_conf
 }
 
 require_app() {
@@ -1467,7 +1455,12 @@ run_set_source() {
     return 0
   fi
   require_root
-  gp_write_source_conf "$url" "$branch"
+  if [[ "$url" == -* || "$branch" == -* ]]; then
+    warn "Refusing source: the URL and branch cannot start with '-'."
+    return 1
+  fi
+  gp_write_source_conf "$url" "$branch" || return 1
+  rm -f "$(gp_legacy_source_conf)"
   log "Recorded source branch ${branch}."
 }
 

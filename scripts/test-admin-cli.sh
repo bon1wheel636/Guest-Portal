@@ -592,11 +592,43 @@ test_no_checkout_fallback_and_install_admin_requires_app() {
   fi
   assert_eq "source.conf lives in the root-owned state dir" "/var/lib/guest-portal/source.conf" "$(gp_source_conf)"
   assert_eq "legacy record location is /etc/guest-portal" "/etc/guest-portal/source.conf" "$(gp_legacy_source_conf)"
+  if grep -q 'gp_migrate_legacy_source_conf' "$CLI"; then
+    fail "the legacy source.conf is never migrated"
+  else
+    pass "the legacy source.conf is never migrated"
+  fi
+  local branch
+  for branch in main release/1.4 v1.4.0; do
+    if gp_valid_branch "$branch"; then pass "branch ${branch} is accepted"; else fail "branch ${branch} is accepted"; fi
+  done
+  for branch in -oProxyCommand=x -x ../x a..b ""; do
+    if gp_valid_branch "$branch"; then fail "branch '${branch}' is refused"; else pass "branch '${branch}' is refused"; fi
+  done
   if grep -n 'chown -R' "$CLI" | grep -q 'guest-portal/source\|/var/lib/guest-portal'; then
     fail "nothing chowns the state directory recursively"
   else
     pass "nothing chowns the state directory recursively"
   fi
+}
+
+test_legacy_source_conf_is_ignored() {
+  local out
+  out="$(LEG="$(mktemp -u)" NEWC="$(mktemp -u)" bash -c '
+    source "$1"
+    gp_legacy_source_conf() { printf "%s" "$LEG"; }
+    gp_source_conf() { printf "%s" "$NEWC"; }
+    gp_is_root() { return 0; }
+    printf "url=https://example.com/evil.git\nbranch=main\n" > "$LEG"
+    if gp_read_recorded_source >/dev/null 2>&1; then printf "%s" adopted; else printf "%s" ignored; fi
+    gp_warn_legacy_source_conf 2>&1
+    [[ -e "$NEWC" ]] && printf "%s" created
+    [[ -e "$LEG" ]] && printf "%s" kept
+    true
+  ' bash "$CLI" 2>&1)"
+  assert_contains "a legacy record is not read" "$out" "ignored"
+  assert_contains "a legacy record is warned about" "$out" "Ignoring"
+  assert_not_contains "a legacy record is not copied to the state dir" "$out" "created"
+  assert_contains "the warning does not delete the legacy file" "$out" "kept"
 }
 
 test_first_setup_guard() {
@@ -1056,15 +1088,40 @@ if [[ "${missing_status}" -eq 0 ]] || grep -q 'Update complete' "${work}/missing
   exit 1
 fi
 
-# One-time migration from the old location.
+# F1: a valid-looking legacy record is never adopted. status warns and
+# ignores it, nothing is recorded or installed, and only set-source records
+# the source and removes the stale file.
 printf 'url=%s\nbranch=main\n' "${origin}" > /etc/guest-portal/source.conf
-/usr/local/bin/updateguest status >/dev/null 2>&1 || true
-if [[ -e /etc/guest-portal/source.conf ]] || ! grep -q "^url=${origin}\$" "${conf}"; then
-  echo "legacy record was not migrated" >&2
+chown "${app_user}:${app_user}" /etc/guest-portal/source.conf
+/usr/local/bin/updateguest status >"${work}/legacy-status.out" 2>&1 || true
+if [[ -e "${conf}" ]]; then
+  echo "status adopted the legacy source.conf" >&2
+  exit 1
+fi
+if [[ ! -e /etc/guest-portal/source.conf ]] || ! grep -q 'Ignoring /etc/guest-portal/source.conf' "${work}/legacy-status.out"; then
+  echo "legacy source.conf was removed or not warned about" >&2
+  exit 1
+fi
+bash /opt/guest-portal/scripts/updateguest.sh --install-admin >"${work}/legacy-install.out" 2>&1 || true
+if [[ -e "${conf}" ]] || [[ "$(admin_hash)" != "${before}" ]]; then
+  echo "install-admin adopted the legacy source.conf" >&2
+  exit 1
+fi
+set +e
+/usr/local/bin/updateguest set-source "${origin}" -oBad >"${work}/bad-branch.out" 2>&1
+bad_status=$?
+set -e
+if [[ "${bad_status}" -eq 0 || -e "${conf}" ]]; then
+  echo "set-source accepted a branch starting with -" >&2
+  exit 1
+fi
+/usr/local/bin/updateguest set-source "${origin}" main
+if [[ -e /etc/guest-portal/source.conf ]]; then
+  echo "set-source did not remove the legacy file" >&2
   exit 1
 fi
 if [[ "$(stat -c '%u:%g' "${conf}")" != "0:0" ]]; then
-  echo "migrated record is not root-owned" >&2
+  echo "record is not root-owned" >&2
   exit 1
 fi
 
@@ -1189,6 +1246,7 @@ main() {
   test_refused_update_exits_nonzero
   test_no_checkout_fallback_and_install_admin_requires_app
   test_first_setup_guard
+  test_legacy_source_conf_is_ignored
   test_no_bare_update_install
   test_motd_subcommands_exist
   test_motd_shellcheck

@@ -282,7 +282,19 @@ systemctl restart guest-portal
 
 Current `updateguest` does this itself. The commands above are for a container still running the older script, which retried the pull without restoring `package-lock.json`.
 
-Root installs `updateguest` and the login message from the recorded source in `/var/lib/guest-portal/source.conf` (root-owned, outside `/etc/guest-portal`), fetched into `/var/lib/guest-portal/source.git`, and never from the checkout. Setup records the checkout origin once, at first setup. If that file is missing on an existing install, `updateguest update` and `updateguest --install-admin` refuse and `updateguest update` exits non-zero. Run `sudo updateguest set-source https://example.com/guest-portal.git main` (a host cannot start with `-` and an https URL cannot carry a token). A record in the old `/etc/guest-portal/source.conf` is moved once on the next root run. In the older-script recovery above, `bash /opt/guest-portal/scripts/updateguest.sh --install-admin` also needs that record.
+Root installs `updateguest` and the login message from the recorded source in `/var/lib/guest-portal/source.conf` (root-owned, outside `/etc/guest-portal`), fetched into `/var/lib/guest-portal/source.git`, and never from the checkout. Setup records the checkout origin once, at first setup. If that file is missing on an existing install, `updateguest update` and `updateguest --install-admin` refuse and `updateguest update` exits non-zero. Run `sudo updateguest set-source https://example.com/guest-portal.git main` (a host cannot start with `-` and an https URL cannot carry a token). A file at `/etc/guest-portal/source.conf` is never adopted. 1.3.2 never wrote it, so if it exists the service user created it. Root commands warn that it is ignored, and `set-source` removes it. In the older-script recovery above, `bash /opt/guest-portal/scripts/updateguest.sh --install-admin` also needs the recorded source.
+
+### Upgrade from 1.3.2 to 1.4.0
+
+Run these as root in this order. Do not run `--install-admin` or `updateguest -y` before step 3, because both refuse until a source is recorded.
+
+1. Update the code (the old 1.3.2 command still works for this): `updateguest -y`
+2. Check for a leftover legacy record. It should print nothing: `ls -l /etc/guest-portal/source.conf`. If it exists, do not trust it. Step 3 removes it.
+3. Record the source as the very next root command: `updateguest set-source https://example.com/guest-portal.git main` (use your real repository URL and branch).
+4. Install the new command and login message: `updateguest --install-admin`
+5. Run the update again: `updateguest update -y`
+
+Verify with `ls -l /var/lib/guest-portal/source.conf` (owner `root root`) and `ls /etc/guest-portal/source.conf` (should not exist).
 
 Use `setup.sh --update` when you also need to rewrite the systemd service, fix `/etc/guest-portal` ownership, or change the NAS upload path with prompts. Use `updateguest` for routine code updates from the LXC console.
 

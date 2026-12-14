@@ -107,8 +107,9 @@ bootstrap_required_scripts() {
 
 install_updateguest_from_path() {
   local source_path="$1"
+  local first_setup="${2:-}"
   if [[ -f "$source_path" ]] && grep -q -- '--install-admin' "$source_path"; then
-    if [[ "${GP_FIRST_SETUP:-}" == "1" ]]; then
+    if [[ "$first_setup" == "first" ]]; then
       bash "$source_path" --install-admin --record-source
     else
       bash "$source_path" --install-admin
@@ -119,14 +120,15 @@ install_updateguest_from_path() {
 }
 
 refresh_updateguest_command() {
+  local first_setup="${1:-}"
   if [[ -f "${var_app_dir}/scripts/updateguest.sh" ]] && grep -q 'run_as_app_user' "${var_app_dir}/scripts/updateguest.sh" 2>/dev/null; then
-    install_updateguest_from_path "${var_app_dir}/scripts/updateguest.sh"
+    install_updateguest_from_path "${var_app_dir}/scripts/updateguest.sh" "$first_setup"
     return 0
   fi
 
   msg_info "Refreshing updateguest command"
   curl -fsSL "${var_repo_raw}/scripts/updateguest.sh" -o /tmp/guest-portal-updateguest.sh
-  install_updateguest_from_path /tmp/guest-portal-updateguest.sh
+  install_updateguest_from_path /tmp/guest-portal-updateguest.sh "$first_setup"
   msg_ok "updateguest command refreshed"
 }
 
@@ -179,7 +181,7 @@ install_node_dependencies() {
   mkdir -p "${var_app_dir}/uploads/backgrounds"
   chown -R "${var_app_user}:${var_app_group}" "${var_app_dir}" /etc/guest-portal
   bootstrap_required_scripts
-  GP_FIRST_SETUP=1 refresh_updateguest_command
+  refresh_updateguest_command first
   msg_ok "Installed Node.js dependencies"
 }
 
