@@ -37,8 +37,6 @@ All notable changes to this project will be documented here.
 - Event create/rename now rejects names that share an upload folder slug with another event (e.g. `Hello World` vs `Hello-World`); merge also refuses when a sibling event already shares the source slug, so admin merge cannot move another event's photos.
 
 ### Added
-- Admin command `updateguest` runs from any directory. With no arguments it still opens the maintenance menu. `updateguest help`, `updateguest --help`, and `updateguest --version` print usage or the app version. If the shell is not root, the command says so and re-runs itself through sudo with the same arguments. The install directory comes from `GUEST_PORTAL_DIR` in the untracked `settings.local` file, and falls back to `/opt/guest-portal`. Install and update refresh the command and do not replace a same-named file that is not Guest Portal's. A bare `update` command is not installed.
-- Login message for interactive root shells. It shows the app version, whether `guest-portal` is active, and whether an update is available (`yes`, `no`, or `unknown`) from a cached check and the age of that check. Login does not use the network. `updateguest status` and `updateguest update` refresh the cache. `GUEST_PORTAL_MOTD=0` in `settings.local` hides the message. `updateguest uninstall` removes the command and the login message and leaves guest data in place.
 - Guest type **Requires event at registration** lets hosts require an event or leave it optional. Day Visitor — Personal still requires one by default; uncheck the setting for guests who are just visiting. Overnight stays stay optional. Existing types keep their previous requirement until the host changes it.
 - Landing page **Already registered?** reopens this phone's visit when the UniFi hotspot sent a client MAC, or accepts a device link code. Name-only lookup is not used, so two guests with the same name cannot take each other's stay.
 - Admin **Rooms & Portal** can edit a room's dashboard URL. Guests already in that room get the new link the next time they open the welcome hub.
@@ -133,6 +131,18 @@ All notable changes to this project will be documented here.
 - `updateguest` now discards local changes to installer scripts before `git pull`, avoiding failures after curl bootstrap downloads into the repo checkout.
 - Installer script cleanup before `git pull` now skips files not yet tracked in the current checkout and removes untracked bootstrap copies that would block the update.
 - Rebuild install now preserves uploaded photos when requested, fixes app checkout ownership before `npm install`, and reports clone/install failures clearly.
+
+---
+
+## [1.4.0] - 2026-12-14
+
+### Added
+- Admin command `updateguest` runs from any directory. With no arguments it still opens the maintenance menu. `updateguest help`, `updateguest --help`, and `updateguest --version` print usage or the app version. If the shell is not root, the command says so and re-runs itself through sudo with the same arguments. The install directory comes from `GUEST_PORTAL_DIR` in the untracked `settings.local` file, and falls back to `/opt/guest-portal`. That file stays `root:root` mode `0644`. Install and update refresh the command only from a root-owned locked file or a file that matches git HEAD, and they do not replace a same-named file that is not Guest Portal's. A bare `update` command is not installed. `MANIFEST.md` lists the 1.4.0 admin-command files with sizes and SHA-256.
+- Login message for interactive root login shells. It shows the app version, whether `guest-portal` is active, and whether an update is available (`yes`, `no`, or `unknown`) from a cached check and the age of that check. Login does not use the network. `updateguest status` and `updateguest update` refresh the cache. `GUEST_PORTAL_MOTD=0` in `settings.local` hides the message. `updateguest uninstall` removes the command and the login message and leaves guest data in place. The note is not shown from a non-login shell.
+
+### Fixed
+- `settings.local` and the update-check cache are not written through a symlink. `chown -R` of the app tree puts `settings.local` back to `root:root`.
+- A container still running the 1.3.1 `updateguest` does not install the login message or `settings.local` on the first `updateguest -y`, because that old command runs the update. A second `updateguest -y`, or one `sudo updateguest --install-admin`, installs them.
 
 ---
 

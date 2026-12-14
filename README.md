@@ -204,9 +204,11 @@ updateguest uninstall -y
 
 `update`, `status`, `admin`, `repair`, `restart`, `uninstall`, `version`, and `help` are the subcommands. Flags after a subcommand are passed through unchanged. `--dry-run`, `--no-restart`, and `-y` / `--yes` still mean what they meant before. Guest photos and `/etc/guest-portal` are not removed by an update. `uninstall` removes only the admin command and the login message.
 
-The install directory is `GUEST_PORTAL_DIR` in `settings.local` next to the checkout. That file is not committed. If the value is missing or not a safe absolute path, the command uses `/opt/guest-portal`. Copy `settings.local.example` when you want to start the file by hand. Install and update create it when it is missing and do not overwrite values already there.
+The install directory is `GUEST_PORTAL_DIR` in `settings.local` next to the checkout. That file is not committed. Root owns it, mode `0644`, and it is not group- or other-writable. The command does not follow a symlink to that file or to its directory. If the value is missing or not a safe absolute path, the command uses `/opt/guest-portal`. Copy `settings.local.example` when you want to start the file by hand. Install and update create it when it is missing and do not overwrite values already there. A root run ignores `GUEST_PORTAL_SETTINGS`, `GUEST_PORTAL_DEFAULT_DIR`, and `GUEST_PORTAL_UPDATE_CACHE`.
 
-Install and update refresh `/usr/local/bin/updateguest`. They leave a same-named file alone when it is not a Guest Portal file. They do not install a command named `update`.
+Install and update refresh `/usr/local/bin/updateguest` from a source that is root-owned and not group-writable, or that matches git HEAD with no untracked replacement. They install it as `root:root` mode `0755`. They leave a same-named file alone when it is not a Guest Portal file. They do not install a command named `update`.
+
+A container that is still on the 1.3.1 `updateguest` command does not install the login message or `settings.local` on the first `updateguest -y`. That old command performs the update itself. After it finishes, run `updateguest -y` again, or run `sudo updateguest --install-admin` once. Either of those installs the command, the login message, and `settings.local`.
 
 ## Login message
 
@@ -219,7 +221,7 @@ An interactive root shell prints a short note:
 
 Login does not contact the network. `updateguest status` and `updateguest update` refresh a cache file, and the note reads only that file. If the cache is missing, the note says `unknown`. The note does not print hostnames, addresses, ports, tokens, or secrets. If anything fails, it prints nothing.
 
-The note is installed at `/etc/update-motd.d/90-guest-portal` and `/etc/profile.d/guest-portal-motd.sh`. The profile snippet is what prints, and only for an interactive root shell. Install and update refresh both files. `updateguest uninstall` removes them.
+The note is installed at `/etc/update-motd.d/90-guest-portal` and `/etc/profile.d/guest-portal-motd.sh`, both `root:root`. The profile snippet is what prints. It runs only for an interactive root **login** shell, the kind that reads `/etc/profile`. A non-login shell does not print it. That includes `bash -c`, a plain `su`, and `pct exec`. Use `pct enter` or an SSH login when you want to see it. Install and update refresh both files. `updateguest uninstall` removes them.
 
 Hide it by setting this in `settings.local`:
 
