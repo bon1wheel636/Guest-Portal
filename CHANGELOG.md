@@ -134,7 +134,7 @@ All notable changes to this project will be documented here.
 
 ---
 
-## [1.4.0] - 2026-12-14
+## [1.4.0] - 2026-12-13
 
 ### Added
 - Admin command `updateguest` runs from any directory. With no arguments it still opens the maintenance menu. `updateguest help`, `updateguest --help`, and `updateguest --version` print usage or the app version. If the shell is not root, the command says so and re-runs itself through sudo with the same arguments. The install directory comes from `GUEST_PORTAL_DIR` in the untracked `settings.local` file, and falls back to `/opt/guest-portal`. That file stays `root:root` mode `0644`. Install and update refresh the command only from a root-owned locked file or a file that matches git HEAD, and they do not replace a same-named file that is not Guest Portal's. A bare `update` command is not installed. `MANIFEST.md` lists the 1.4.0 admin-command files with sizes and SHA-256.
@@ -143,6 +143,7 @@ All notable changes to this project will be documented here.
 ### Fixed
 - `settings.local` and the update-check cache are not written through a symlink. `chown -R` of the app tree puts `settings.local` back to `root:root`.
 - A container still running the 1.3.1 `updateguest` does not install the login message or `settings.local` on the first `updateguest -y`, because that old command runs the update. A second `updateguest -y`, or one `sudo updateguest --install-admin`, installs them.
+- Refreshing the admin command no longer copies `/usr/local/bin/updateguest` onto itself, and a failed refresh does not skip the service restart. Root installs `updateguest` and the login note from a verified `origin` fetch, not from the working tree. Git commands on the checkout use `-c safe.directory=<that path>` only.
 
 ---
 
