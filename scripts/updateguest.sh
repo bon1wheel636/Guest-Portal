@@ -102,8 +102,17 @@ log() {
 # settings.local is the untracked file of live values. It is never sourced:
 # a value with command substitution must not run. Only two keys are read.
 
+gp_is_root() {
+  [[ "${EUID}" -eq 0 ]]
+}
+
 gp_update_cache_file() {
-  printf '%s\n' "${GUEST_PORTAL_UPDATE_CACHE:-/var/cache/guest-portal/update-check}"
+  # A root run ignores GUEST_PORTAL_UPDATE_CACHE and uses the fixed path.
+  if gp_is_root; then
+    printf '%s' /var/cache/guest-portal/update-check
+    return 0
+  fi
+  printf '%s' "${GUEST_PORTAL_UPDATE_CACHE:-/var/cache/guest-portal/update-check}"
 }
 
 gp_effective_uid() {
@@ -124,11 +133,12 @@ gp_valid_install_dir() {
 }
 
 # Print one settings value. Empty and return 1 when the key is missing or unsafe.
+# Does not follow a symlink.
 gp_read_setting() {
   local key="$1"
   local file="$2"
   local line val
-  [[ -f "$file" ]] || return 1
+  [[ -f "$file" && ! -L "$file" ]] || return 1
   line="$(grep -E "^[[:space:]]*${key}=" "$file" 2>/dev/null | tail -n 1 || true)"
   [[ -n "$line" ]] || return 1
   val="${line#*=}"
@@ -147,13 +157,15 @@ gp_read_setting() {
   printf '%s' "$val"
 }
 
-# Echo the install directory. Explicit GUEST_PORTAL_SETTINGS wins for tests
-# and for operators who point at a copy of the file. Otherwise look beside
-# this checkout, then the default path, then the legacy path.
+# Echo the install directory. When not root, GUEST_PORTAL_SETTINGS may point
+# at a copy of the file (used by the test suite). Root ignores that variable
+# and reads only the fixed paths below. A symlink is never followed.
 gp_install_dir_from_settings() {
-  local file dir
-  if [[ -n "${GUEST_PORTAL_SETTINGS:-}" ]]; then
-    [[ -f "${GUEST_PORTAL_SETTINGS}" ]] || return 1
+  local dir candidate
+  if ! gp_is_root && [[ -n "${GUEST_PORTAL_SETTINGS:-}" ]]; then
+    if [[ -L "${GUEST_PORTAL_SETTINGS}" || ! -f "${GUEST_PORTAL_SETTINGS}" ]]; then
+      return 1
+    fi
     dir="$(gp_read_setting GUEST_PORTAL_DIR "${GUEST_PORTAL_SETTINGS}" || true)"
     if gp_valid_install_dir "$dir"; then
       printf '%s' "$dir"
@@ -161,13 +173,13 @@ gp_install_dir_from_settings() {
     fi
     return 1
   fi
-  local candidate
-  for candidate in \
-    "${GP_SCRIPT_DIR}/../settings.local" \
-    "${APP_DIR}/settings.local" \
-    "${LEGACY_DIR}/settings.local"
-  do
-    [[ -f "$candidate" ]] || continue
+  local -a candidates=()
+  if ! gp_is_root && [[ -f "${GP_SCRIPT_DIR}/../settings.local" ]]; then
+    candidates+=("${GP_SCRIPT_DIR}/../settings.local")
+  fi
+  candidates+=("${APP_DIR}/settings.local" "${LEGACY_DIR}/settings.local")
+  for candidate in "${candidates[@]}"; do
+    [[ -f "$candidate" && ! -L "$candidate" ]] || continue
     dir="$(gp_read_setting GUEST_PORTAL_DIR "$candidate" || true)"
     if gp_valid_install_dir "$dir"; then
       printf '%s' "$dir"
@@ -178,13 +190,18 @@ gp_install_dir_from_settings() {
 }
 
 gp_configured_install_dir() {
-  local configured
+  local configured default_dir
   configured="$(gp_install_dir_from_settings || true)"
   if [[ -n "$configured" ]]; then
     printf '%s' "$configured"
     return 0
   fi
-  printf '%s' "${GUEST_PORTAL_DEFAULT_DIR:-$APP_DIR}"
+  if gp_is_root; then
+    default_dir="$APP_DIR"
+  else
+    default_dir="${GUEST_PORTAL_DEFAULT_DIR:-$APP_DIR}"
+  fi
+  printf '%s' "$default_dir"
 }
 
 gp_read_package_version() {
@@ -265,28 +282,118 @@ gp_motd_source_dir() {
   return 1
 }
 
-# Create settings.local when it is missing. Never overwrite a live value.
-gp_ensure_settings_local() {
-  local dir="$1"
-  local file
-  gp_valid_install_dir "$dir" || return 0
-  [[ -d "$dir" ]] || return 0
-  file="${dir}/settings.local"
-  if [[ ! -e "$file" ]]; then
-    cat > "$file" <<EOF
-# Local Guest Portal settings. This file is not committed.
-# Set GUEST_PORTAL_MOTD=0 to hide the login message.
-GUEST_PORTAL_DIR=${dir}
-GUEST_PORTAL_MOTD=1
-EOF
-    chmod 644 "$file" 2>/dev/null || true
-    return 0
+# True when path or its parent directory is a symlink.
+gp_path_or_parent_is_symlink() {
+  local path="$1"
+  local parent
+  parent="$(dirname "$path")"
+  [[ -L "$path" || -L "$parent" ]]
+}
+
+# Replace dest with stdin. The write stays in dest's directory (mktemp + mv -T)
+# so a symlink is not followed. Caller must already have rejected a symlink.
+gp_write_file_nofollow() {
+  local dest="$1"
+  local mode="$2"
+  local parent tmp
+  parent="$(dirname "$dest")"
+  if gp_path_or_parent_is_symlink "$dest"; then
+    log "Refusing to write ${dest}: the path or its parent is a symlink."
+    return 1
   fi
-  [[ -f "$file" ]] || return 0
-  if ! grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
-    printf 'GUEST_PORTAL_DIR=%s\n' "$dir" >> "$file" || true
+  if [[ ! -d "$parent" ]]; then
+    log "Refusing to write ${dest}: parent directory is missing."
+    return 1
+  fi
+  if [[ -e "$dest" && ! -f "$dest" ]]; then
+    log "Refusing to write ${dest}: not a regular file."
+    return 1
+  fi
+  tmp="$(mktemp "${parent}/.guest-portal-write.XXXXXX")"
+  if ! cat > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
+  if gp_path_or_parent_is_symlink "$dest"; then
+    rm -f "$tmp"
+    log "Refusing to write ${dest}: the path or its parent is a symlink."
+    return 1
+  fi
+  if ! mv -T -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod "$mode" "$dest" || return 1
+  if gp_is_root; then
+    chown root:root "$dest"
   fi
   return 0
+}
+
+# After chown -R guestportal, put settings.local back to root and drop
+# group/other write. A symlink is left untouched.
+gp_protect_settings_local() {
+  local dir="${1:-}"
+  local file
+  [[ -n "$dir" ]] || return 0
+  if [[ -L "$dir" ]]; then
+    log "Leaving ${dir}/settings.local unchanged because the directory is a symlink."
+    return 0
+  fi
+  file="${dir}/settings.local"
+  if [[ ! -e "$file" && ! -L "$file" ]]; then
+    return 0
+  fi
+  if [[ -L "$file" ]]; then
+    log "Leaving ${file} unchanged because it is a symlink."
+    return 0
+  fi
+  chmod 644 "$file" || return 1
+  if gp_is_root; then
+    chown root:root "$file"
+  fi
+  return 0
+}
+
+gp_chown_app_tree() {
+  chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  gp_protect_settings_local "${APP_PATH}"
+}
+
+# Create settings.local when it is missing. Never overwrite a live value.
+# Never follow a symlink, and never leave the file writable by the service user.
+gp_ensure_settings_local() {
+  local dir="$1"
+  local file body
+  gp_valid_install_dir "$dir" || return 0
+  if [[ -L "$dir" ]]; then
+    log "Refusing to write ${dir}/settings.local: the directory is a symlink."
+    return 1
+  fi
+  [[ -d "$dir" ]] || return 0
+  file="${dir}/settings.local"
+  if [[ -L "$file" ]]; then
+    log "Refusing to write ${file}: it is a symlink."
+    return 1
+  fi
+  if [[ -e "$file" && ! -f "$file" ]]; then
+    log "Refusing to write ${file}: not a regular file."
+    return 1
+  fi
+  if [[ -f "$file" ]] && grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
+    gp_protect_settings_local "$dir"
+    return 0
+  fi
+  if [[ -f "$file" ]]; then
+    body="$(cat "$file")"$'\n'"GUEST_PORTAL_DIR=${dir}"
+  else
+    body="# Local Guest Portal settings. This file is not committed.
+# Set GUEST_PORTAL_MOTD=0 to hide the login message.
+GUEST_PORTAL_DIR=${dir}
+GUEST_PORTAL_MOTD=1"
+  fi
+  printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
 }
 
 # Install or refresh the admin command and the login message. Idempotent.
@@ -364,13 +471,23 @@ gp_refresh_update_cache() {
   fi
   cache="$(gp_update_cache_file)"
   cache_dir="$(dirname "$cache")"
-  mkdir -p "$cache_dir" 2>/dev/null || return 0
+  if gp_path_or_parent_is_symlink "$cache"; then
+    log "Refusing to write ${cache}: the path or its parent is a symlink."
+    return 1
+  fi
+  if [[ -e "$cache_dir" && ! -d "$cache_dir" ]]; then
+    log "Refusing to write ${cache}: parent is not a directory."
+    return 1
+  fi
+  if [[ ! -d "$cache_dir" ]]; then
+    mkdir -p "$cache_dir" || return 1
+  fi
+  if gp_path_or_parent_is_symlink "$cache"; then
+    log "Refusing to write ${cache}: the path or its parent is a symlink."
+    return 1
+  fi
   now="$(date +%s)"
-  tmp="$(mktemp "${cache_dir}/update-check.XXXXXX")"
-  printf 'state=%s\nchecked_epoch=%s\n' "$state" "$now" > "$tmp"
-  chmod 644 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$cache"
-  return 0
+  printf 'state=%s\nchecked_epoch=%s\n' "$state" "$now" | gp_write_file_nofollow "$cache" 644
 }
 
 gp_cached_update_state() {
@@ -774,7 +891,7 @@ run_update() {
   log "Application path: ${APP_PATH}"
   log ""
 
-  run_step "Fixing ownership..." chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  run_step "Fixing ownership..." gp_chown_app_tree
   ensure_git_safe_directory "${APP_PATH}"
   pull_latest_code
   run_step "Installing npm dependencies..." run_as_app_user "cd '${APP_PATH}' && npm install"
@@ -784,7 +901,7 @@ run_update() {
     groupadd --system '${APP_GROUP}' 2>/dev/null || true
     id -u '${APP_USER}' >/dev/null 2>&1 || useradd --system --gid '${APP_GROUP}' --home-dir '${APP_DIR}' --shell /usr/sbin/nologin '${APP_USER}'
   "
-  run_step "Finalizing ownership..." chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  run_step "Finalizing ownership..." gp_chown_app_tree
 
   if [[ -f "${APP_PATH}/scripts/updateguest.sh" ]]; then
     run_step "Refreshing admin command and login message..." gp_install_admin_surfaces
@@ -868,7 +985,7 @@ run_repair() {
     return 0
   fi
   log "Fixing ownership..."
-  chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  gp_chown_app_tree
   restart_service
 }
 

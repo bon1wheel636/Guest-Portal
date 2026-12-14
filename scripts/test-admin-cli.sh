@@ -180,6 +180,91 @@ test_install_dir_resolution() {
   rm -f "$settings"
 }
 
+test_settings_and_cache_are_not_followed() {
+  local dir real link out status mode owner
+  dir="$(mktemp -d)"
+  real="$(mktemp -d)"
+  printf 'secret-target\n' > "${real}/settings.local"
+  ln -s "${real}/settings.local" "${dir}/settings.local"
+  set +e
+  out="$(gp_ensure_settings_local "$dir" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "symlinked settings.local is refused"
+  else
+    fail "symlinked settings.local is refused (status ${status})"
+  fi
+  assert_contains "symlink refusal names the settings file" "$out" "symlink"
+  assert_eq "symlink target was not modified" "secret-target" "$(cat "${real}/settings.local")"
+
+  local parent_link
+  parent_link="$(mktemp -d)"
+  ln -s "$real" "${parent_link}/via-link"
+  set +e
+  out="$(gp_ensure_settings_local "${parent_link}/via-link" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "symlinked settings directory is refused"
+  else
+    fail "symlinked settings directory is refused"
+  fi
+  assert_eq "directory symlink target was not modified" "secret-target" "$(cat "${real}/settings.local")"
+
+  local cache_dir cache_target
+  cache_dir="$(mktemp -d)"
+  cache_target="$(mktemp)"
+  printf 'cache-secret\n' > "$cache_target"
+  ln -s "$cache_target" "${cache_dir}/update-check"
+  set +e
+  out="$(APP_PATH="${dir}/not-a-repo" GUEST_PORTAL_UPDATE_CACHE="${cache_dir}/update-check" gp_refresh_update_cache 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "symlinked update cache is refused"
+  else
+    fail "symlinked update cache is refused"
+  fi
+  assert_contains "cache refusal names a symlink" "$out" "symlink"
+  assert_eq "cache symlink target was not modified" "cache-secret" "$(cat "$cache_target")"
+
+  local cache_parent
+  cache_parent="$(mktemp -d)"
+  ln -s "$cache_dir" "${cache_parent}/linked"
+  set +e
+  out="$(APP_PATH="${dir}/not-a-repo" GUEST_PORTAL_UPDATE_CACHE="${cache_parent}/linked/update-check" gp_refresh_update_cache 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "symlinked update cache directory is refused"
+  else
+    fail "symlinked update cache directory is refused"
+  fi
+
+  gp_ensure_settings_local "$real"
+  mode="$(stat -c '%a' "${real}/settings.local")"
+  if [[ $((8#$mode & 022)) -eq 0 ]]; then
+    pass "settings.local is not group- or other-writable (${mode})"
+  else
+    fail "settings.local is not group- or other-writable (${mode})"
+  fi
+  if sudo -n true >/dev/null 2>&1; then
+    sudo -n bash -c 'source "$1"; gp_ensure_settings_local "$2"' bash "$CLI" "$real"
+    owner="$(stat -c '%u:%g' "${real}/settings.local")"
+    assert_eq "settings.local is root-owned" "0:0" "$owner"
+    mode="$(stat -c '%a' "${real}/settings.local")"
+    if [[ $((8#$mode & 022)) -eq 0 ]]; then
+      pass "root-owned settings.local stays not group- or other-writable (${mode})"
+    else
+      fail "root-owned settings.local stays not group- or other-writable (${mode})"
+    fi
+  else
+    fail "settings.local is root-owned (sudo -n is not available)"
+  fi
+  rm -rf "$dir" "$real" "$parent_link" "$cache_dir" "$cache_parent" "$cache_target"
+}
+
 test_refuses_foreign_command() {
   local src dest foreign legacy
   src="$(mktemp)"
@@ -390,6 +475,7 @@ main() {
   test_argument_passthrough
   test_sudo_reexec
   test_install_dir_resolution
+  test_settings_and_cache_are_not_followed
   test_refuses_foreign_command
   test_no_bare_update_install
   test_motd_subcommands_exist
