@@ -123,16 +123,27 @@ EOF
 
 test_argument_passthrough() {
   local recorded
-  recorded="$(
-    # shellcheck source=/dev/null
-    source "$CLI"
-    # shellcheck disable=SC2317
-    run_update() {
-      printf '%s\n' "$@"
-    }
+  recorded="$(bash -c '
+    source "$1"
+    run_update() { printf "%s\n" "$@"; }
     dispatch update --backup --dry-run
-  )"
+  ' bash "$CLI")"
   assert_eq "update subcommand forwards arguments unchanged" $'--backup\n--dry-run' "$recorded"
+}
+
+test_motd_shellcheck() {
+  local script
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    fail "shellcheck covers the login note scripts"
+    return
+  fi
+  for script in "${WORKSPACE}/scripts/motd/"*; do
+    if shellcheck -x "$script"; then
+      pass "shellcheck $(basename "$script")"
+    else
+      fail "shellcheck $(basename "$script")"
+    fi
+  done
 }
 
 test_sudo_reexec() {
@@ -605,6 +616,7 @@ main() {
   test_trusted_install_sources
   test_no_bare_update_install
   test_motd_subcommands_exist
+  test_motd_shellcheck
   test_motd
   echo ""
   echo "Results: ${PASSED} passed, ${FAILED} failed"
