@@ -255,7 +255,7 @@ test_cli_help_and_admin_config() {
   fi
 
   set +e
-  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=0 bash "${WORKSPACE}/scripts/updateguest.sh" update --not-a-flag 2>&1)"
+  output="$(bash -c 'source "$1"; run_update --not-a-flag' bash "${WORKSPACE}/scripts/updateguest.sh" 2>&1)"
   status=$?
   set -e
   if [[ "$status" -ne 0 && "$output" == *"Unknown option"* ]]; then
@@ -266,7 +266,7 @@ test_cli_help_and_admin_config() {
 
   local sudo_log sudo_bin
   sudo_log="${ROOT}/sudo-menu-args"
-  sudo_bin="${ROOT}/sudo-menu"
+  sudo_bin="${ROOT}/sudo"
   cat > "$sudo_bin" <<EOF
 #!/bin/bash
 printf '%s\n' "\$@" > "${sudo_log}"
@@ -274,7 +274,7 @@ exit 0
 EOF
   chmod 755 "$sudo_bin"
   set +e
-  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=1000 GUEST_PORTAL_CLI_SUDO_BIN="$sudo_bin" bash "${WORKSPACE}/scripts/updateguest.sh" 2>&1 </dev/null)"
+  output="$(PATH="${ROOT}:${PATH}" bash "${WORKSPACE}/scripts/updateguest.sh" 2>&1 </dev/null)"
   status=$?
   set -e
   if [[ "$status" -eq 0 && "$output" == *"Re-running with sudo"* && -f "$sudo_log" ]]; then

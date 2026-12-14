@@ -115,15 +115,6 @@ gp_update_cache_file() {
   printf '%s' "${GUEST_PORTAL_UPDATE_CACHE:-/var/cache/guest-portal/update-check}"
 }
 
-gp_effective_uid() {
-  # GUEST_PORTAL_CLI_TEST is set only by the admin-command tests.
-  if [[ "${GUEST_PORTAL_CLI_TEST:-}" == "1" && -n "${GUEST_PORTAL_CLI_UID:-}" ]]; then
-    printf '%s\n' "${GUEST_PORTAL_CLI_UID}"
-    return 0
-  fi
-  id -u
-}
-
 gp_valid_install_dir() {
   local dir="$1"
   [[ "$dir" == /* ]] || return 1
@@ -571,9 +562,8 @@ gp_cached_update_state() {
 # Not root: say so, then re-exec the same arguments through sudo.
 # GUEST_PORTAL_SUDO_REEXEC stops a second hop if sudo did not raise privileges.
 gp_reexec_as_root() {
-  local uid sudo_bin
-  uid="$(gp_effective_uid)"
-  if [[ "$uid" -eq 0 ]]; then
+  local sudo_bin
+  if [[ "${EUID}" -eq 0 ]]; then
     return 0
   fi
   if [[ "${GUEST_PORTAL_SUDO_REEXEC:-}" == "1" ]]; then
@@ -582,9 +572,6 @@ gp_reexec_as_root() {
   fi
   log "Guest Portal admin needs root. Re-running with sudo..."
   sudo_bin="sudo"
-  if [[ "${GUEST_PORTAL_CLI_TEST:-}" == "1" && -n "${GUEST_PORTAL_CLI_SUDO_BIN:-}" ]]; then
-    sudo_bin="${GUEST_PORTAL_CLI_SUDO_BIN}"
-  fi
   if [[ ! -x "$sudo_bin" ]] && ! command -v "$sudo_bin" >/dev/null 2>&1; then
     log "Guest Portal admin needs root. sudo was not found; run this command as root."
     exit 1
@@ -1248,6 +1235,7 @@ gp_cli_main() {
   # through sudo first, with the original arguments unchanged.
   if [[ "${1:-}" == "--install-admin" ]]; then
     gp_reexec_as_root "$@"
+    require_root
     gp_install_admin_surfaces
     return 0
   fi

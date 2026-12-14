@@ -11,7 +11,20 @@
 #
 # shellcheck shell=sh disable=SC3043
 
+# Root login shells ignore caller-supplied path overrides.
+guest_portal_motd_is_root() {
+  if [ -n "${EUID:-}" ]; then
+    [ "$EUID" -eq 0 ]
+    return
+  fi
+  [ "$(id -u 2>/dev/null || printf '%s' 1)" -eq 0 ]
+}
+
 guest_portal_motd_cache_file() {
+  if guest_portal_motd_is_root; then
+    printf '%s' /var/cache/guest-portal/update-check
+    return 0
+  fi
   if [ -n "${GUEST_PORTAL_UPDATE_CACHE:-}" ]; then
     printf '%s' "$GUEST_PORTAL_UPDATE_CACHE"
     return 0
@@ -43,15 +56,15 @@ guest_portal_motd_read_raw() {
 }
 
 guest_portal_motd_settings_file() {
-  if [ -n "${GUEST_PORTAL_SETTINGS:-}" ]; then
-    if [ -f "$GUEST_PORTAL_SETTINGS" ]; then
+  if ! guest_portal_motd_is_root && [ -n "${GUEST_PORTAL_SETTINGS:-}" ]; then
+    if [ -f "$GUEST_PORTAL_SETTINGS" ] && [ ! -L "$GUEST_PORTAL_SETTINGS" ]; then
       printf '%s' "$GUEST_PORTAL_SETTINGS"
       return 0
     fi
     return 1
   fi
   for _gp_candidate in /opt/guest-portal/settings.local /root/guest-portal/settings.local; do
-    if [ -f "$_gp_candidate" ]; then
+    if [ -f "$_gp_candidate" ] && [ ! -L "$_gp_candidate" ]; then
       printf '%s' "$_gp_candidate"
       return 0
     fi

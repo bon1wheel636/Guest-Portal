@@ -81,6 +81,46 @@ test_help_and_version_without_root() {
   rm -rf "$app" "$settings"
 }
 
+test_root_ignores_env_overrides() {
+  if grep -q 'GUEST_PORTAL_CLI_TEST' "$CLI"; then
+    fail "shipped CLI has no GUEST_PORTAL_CLI_TEST hook"
+  else
+    pass "shipped CLI has no GUEST_PORTAL_CLI_TEST hook"
+  fi
+  if sudo -n true >/dev/null 2>&1; then
+    local got cache_path
+    got="$(sudo -n env GUEST_PORTAL_DEFAULT_DIR=/tmp/should-not-stick GUEST_PORTAL_SETTINGS=/tmp/no-such-settings bash -c 'source "$1"; gp_configured_install_dir' bash "$CLI")"
+    assert_eq "root ignores install-dir env overrides" "/opt/guest-portal" "$got"
+    cache_path="$(sudo -n env GUEST_PORTAL_UPDATE_CACHE=/tmp/should-not-stick bash -c 'source "$1"; gp_update_cache_file' bash "$CLI")"
+    assert_eq "root ignores update-cache env override" "/var/cache/guest-portal/update-check" "$cache_path"
+    local motd_cache
+    motd_cache="$(sudo -n env GUEST_PORTAL_UPDATE_CACHE=/tmp/should-not-stick GUEST_PORTAL_MOTD_SOURCED=1 bash -c 'source "$1"; guest_portal_motd_cache_file' bash "$MOTD")"
+    assert_eq "root login note ignores update-cache env override" "/var/cache/guest-portal/update-check" "$motd_cache"
+  else
+    fail "root ignores install-dir env overrides (sudo -n is not available)"
+  fi
+
+  local shim_dir shim_log output status
+  shim_dir="$(mktemp -d)"
+  shim_log="${shim_dir}/args"
+  cat > "${shim_dir}/sudo" <<EOF
+#!/bin/bash
+printf '%s\n' "\$@" > "${shim_log}"
+exit 0
+EOF
+  chmod 755 "${shim_dir}/sudo"
+  set +e
+  output="$(PATH="${shim_dir}:${PATH}" bash "$CLI" --install-admin 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 && "$output" == *"Re-running with sudo"* && -f "$shim_log" ]]; then
+    pass "--install-admin re-execs through sudo when not root"
+  else
+    fail "--install-admin re-execs through sudo when not root (status ${status}: ${output})"
+  fi
+  rm -rf "$shim_dir"
+}
+
 test_argument_passthrough() {
   local recorded
   recorded="$(
@@ -108,7 +148,7 @@ EOF
   chmod 755 "$sudo_bin"
 
   set +e
-  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=1000 GUEST_PORTAL_CLI_SUDO_BIN="$sudo_bin" bash "$CLI" update --backup --dry-run 2>&1)"
+  output="$(PATH="${root}:${PATH}" bash "$CLI" update --backup --dry-run 2>&1)"
   status=$?
   set -e
   if [[ "$status" -eq 0 ]]; then
@@ -123,7 +163,7 @@ EOF
 
   rm -f "$sudo_log"
   set +e
-  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=1000 GUEST_PORTAL_SUDO_REEXEC=1 GUEST_PORTAL_CLI_SUDO_BIN="$sudo_bin" bash "$CLI" status 2>&1)"
+  output="$(PATH="${root}:${PATH}" GUEST_PORTAL_SUDO_REEXEC=1 bash "$CLI" status 2>&1)"
   status=$?
   set -e
   if [[ "$status" -ne 0 ]]; then
@@ -556,6 +596,7 @@ main() {
   echo ""
   test_version_files_match
   test_help_and_version_without_root
+  test_root_ignores_env_overrides
   test_argument_passthrough
   test_sudo_reexec
   test_install_dir_resolution
