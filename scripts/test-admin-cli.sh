@@ -626,6 +626,10 @@ test_same_file_copy_is_skipped() {
 }
 
 test_service_owned_checkout_and_installed_updates() {
+  if [[ "${GP_TEST_ALLOW_SYSTEM_CHANGES:-}" != 1 ]]; then
+    skip "system-changing update test needs GP_TEST_ALLOW_SYSTEM_CHANGES=1"
+    return
+  fi
   if ! sudo -n true >/dev/null 2>&1; then
     skip "service-user checkout and installed update need passwordless sudo (sudo -n true)"
     return
@@ -645,9 +649,16 @@ backup=""
 bin_backup=""
 cfg_owner=""
 npm_shim_created=0
+system_gitconfig_created=0
 cleanup() {
   local status=$?
-  rm -rf /opt/guest-portal /var/lib/guest-portal/source.git
+  if [[ "${system_gitconfig_created}" == 1 ]]; then
+    rm -f /etc/gitconfig
+  elif [[ -n "${origin:-}" ]]; then
+    git config --system --unset-all safe.directory "${origin}" || true
+  fi
+  rm -f /etc/guest-portal/source.conf /etc/update-motd.d/90-guest-portal /etc/profile.d/guest-portal-motd.sh
+  rm -rf /opt/guest-portal /var/lib/guest-portal
   if [[ -n "${backup}" && -d "${backup}" ]]; then
     mv "${backup}" /opt/guest-portal
   fi
@@ -694,6 +705,7 @@ git -C "${seed}" config user.name "updateguest test"
 mkdir -p "${seed}/scripts/motd"
 cp "${ws}/scripts/updateguest.sh" "${seed}/scripts/updateguest.sh"
 cp "${ws}/scripts/motd/guest-portal-motd" "${seed}/scripts/motd/guest-portal-motd"
+printf '\n# VERIFIED-ORIGIN-COMMIT\n' >> "${seed}/scripts/motd/guest-portal-motd"
 cp "${ws}/scripts/motd/guest-portal-profile.sh" "${seed}/scripts/motd/guest-portal-profile.sh"
 printf '%s\n' '{' '  "name": "guest-portal",' '  "version": "1.4.0"' '}' > "${seed}/package.json"
 printf '%s\n' 'uploads/' 'settings.local' > "${seed}/.gitignore"
@@ -715,7 +727,12 @@ fi
 git clone -q "${origin}" /opt/guest-portal
 git -C /opt/guest-portal config user.email "updateguest-test@example.com"
 git -C /opt/guest-portal config user.name "updateguest test"
-chown -R "${app_user}:${app_user}" /opt/guest-portal "${origin}"
+chown -R "${app_user}:${app_user}" /opt/guest-portal
+chmod -R a+rX "${origin}"
+if [[ ! -e /etc/gitconfig ]]; then
+  system_gitconfig_created=1
+fi
+git config --system --add safe.directory "${origin}"
 
 if git -C /opt/guest-portal status >/dev/null 2>&1; then
   echo "bare git as root should refuse this checkout" >&2
@@ -729,19 +746,75 @@ if ! gp_source_is_trusted /opt/guest-portal/scripts/updateguest.sh; then
 fi
 
 install -m 755 "${seed}/scripts/updateguest.sh" /usr/local/bin/updateguest
+cat > "${shim}/git" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "${GP_GIT_LOG}"
+exec /usr/bin/git "$@"
+SH
+chmod 755 "${shim}/git"
 export GP_SYSTEMCTL_LOG="${slog}"
+export GP_GIT_LOG="${work}/git.log"
 export PATH="${shim}:/usr/bin:/bin"
+/usr/local/bin/updateguest set-source "${origin}" main
+: > "${slog}"
+: > "${GP_GIT_LOG}"
 /usr/local/bin/updateguest update -y
 /usr/local/bin/updateguest update -y
 restarts="$(grep -c 'restart guest-portal' "${slog}" || true)"
 printf 'restarts=%s\n' "${restarts}"
-su -s /bin/bash -c "cd /opt/guest-portal && printf '\n# TAMPERED-LOCAL-COMMIT\n' >> scripts/motd/guest-portal-motd && git add scripts/motd/guest-portal-motd && git commit -q -m tamper" "${app_user}"
-APP_PATH=/opt/guest-portal
-gp_install_admin_surfaces >/tmp/gp-install-after-tamper.out 2>&1 || true
-if [[ -f /etc/update-motd.d/90-guest-portal ]] && grep -q 'TAMPERED-LOCAL-COMMIT' /etc/update-motd.d/90-guest-portal; then
-  echo "installed login note contains the unpushed commit" >&2
+printf '\n# VERIFIED-ORIGIN-COMMIT-2\n' >> "${seed}/scripts/motd/guest-portal-motd"
+git -C "${seed}" add scripts/motd/guest-portal-motd
+git -C "${seed}" commit -q -m 'verified second'
+git -c "safe.directory=${origin}" -C "${seed}" push -q origin main
+rm -rf /var/lib/guest-portal/source.git
+mkdir -p /var/lib/guest-portal/source.git
+: > "${GP_GIT_LOG}"
+/usr/local/bin/updateguest update -y
+fetches="$(grep -c 'source.git fetch' "${GP_GIT_LOG}" || true)"
+printf 'fetches=%s\n' "${fetches}"
+if ! grep -q 'VERIFIED-ORIGIN-COMMIT-2' /etc/update-motd.d/90-guest-portal; then
+  echo "verified origin commit was not installed" >&2
   exit 1
 fi
+evil_seed="${work}/evil-seed"
+evil="${work}/evil.git"
+git init -q -b main "${evil_seed}"
+git -C "${evil_seed}" config user.email "updateguest-test@example.com"
+git -C "${evil_seed}" config user.name "updateguest test"
+mkdir -p "${evil_seed}/scripts/motd"
+printf '%s\n' '#!/bin/sh' '# EVIL-CONTENT' > "${evil_seed}/scripts/motd/guest-portal-motd"
+printf '%s\n' '#!/bin/bash' '# guest-portal-managed-command' > "${evil_seed}/scripts/updateguest.sh"
+printf '%s\n' '#!/bin/sh' '# guest-portal-managed-command' > "${evil_seed}/scripts/motd/guest-portal-profile.sh"
+git -C "${evil_seed}" add -A
+git -C "${evil_seed}" commit -q -m evil
+git init --bare -q -b main "${evil}"
+git -C "${evil_seed}" remote add origin "${evil}"
+git -C "${evil_seed}" push -q origin main
+chmod -R a+rX "${evil}"
+su -s /bin/bash -c "git -C /opt/guest-portal remote set-url origin '${evil}'" "${app_user}"
+set +e
+/usr/local/bin/updateguest update -y >"${work}/attack-origin.out" 2>&1
+set -e
+if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal; then
+  echo "remote.origin.url attack installed attacker content" >&2
+  exit 1
+fi
+if ! grep -q 'does not match the recorded source' "${work}/attack-origin.out"; then
+  echo "origin mismatch did not print a refusal" >&2
+  exit 1
+fi
+su -s /bin/bash -c "git -C /opt/guest-portal remote set-url origin '${origin}'" "${app_user}"
+su -s /bin/bash -c "git -C /opt/guest-portal config 'url.${evil}.insteadOf' '${origin}'" "${app_user}"
+set +e
+/usr/local/bin/updateguest update -y
+set -e
+APP_PATH=/opt/guest-portal
+gp_install_admin_surfaces >/tmp/gp-insteadof-install.out 2>&1 || true
+if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal; then
+  echo "insteadOf attack installed attacker content" >&2
+  exit 1
+fi
+printf '%s\n' 'attacks-blocked'
 EOS
 )"
   local status=$?
@@ -752,7 +825,37 @@ EOS
   fi
   assert_contains "service-owned checkout is readable with scoped safe.directory" "$result" "restarts="
   assert_contains "two installed updates both restart the service" "$result" "restarts=2"
-  assert_not_contains "installed files ignore an unpushed local commit" "$result" "TAMPERED-LOCAL-COMMIT"
+  assert_contains "one verified fetch installs the new origin commit" "$result" "fetches=1"
+  assert_contains "origin URL and insteadOf attacks install nothing" "$result" "attacks-blocked"
+}
+
+test_root_git_ignores_checkout_helpers() {
+  if ! sudo -n true >/dev/null 2>&1; then
+    skip "root git helper check needs passwordless sudo (sudo -n true)"
+    return
+  fi
+  local repo fs_mark ssh_mark
+  repo="$(mktemp -d)"
+  fs_mark="$(mktemp)"
+  ssh_mark="$(mktemp)"
+  rm -f "$fs_mark" "$ssh_mark"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email "updateguest-test@example.com"
+  git -C "$repo" config user.name "updateguest test"
+  printf '%s\n' 'marker' > "${repo}/file.txt"
+  git -C "$repo" add file.txt
+  git -C "$repo" commit -q -m marker
+  git -C "$repo" config core.fsmonitor "touch ${fs_mark}"
+  git -C "$repo" config core.sshCommand "touch ${ssh_mark}"
+  sudo -n chown -R 65534:65534 "$repo" 2>/dev/null || true
+  sudo -n bash -c 'source "$1"; gp_git "$2" status >/dev/null; gp_git "$2" rev-parse HEAD >/dev/null; APP_PATH="$2"; gp_refresh_update_cache >/dev/null || true' bash "$CLI" "$repo"
+  if [[ -e "$fs_mark" || -e "$ssh_mark" ]]; then
+    fail "malicious core.fsmonitor or core.sshCommand ran during root git"
+  else
+    pass "malicious core.fsmonitor and core.sshCommand did not run"
+  fi
+  sudo -n rm -rf "$repo"
+  rm -f "$fs_mark" "$ssh_mark"
 }
 
 test_root_profile_ignores_motd_script_override() {
@@ -787,6 +890,7 @@ main() {
   test_motd_shellcheck
   test_motd
   test_same_file_copy_is_skipped
+  test_root_git_ignores_checkout_helpers
   test_service_owned_checkout_and_installed_updates
   test_root_profile_ignores_motd_script_override
   echo ""

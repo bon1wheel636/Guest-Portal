@@ -129,7 +129,7 @@ install_updateguest_command() {
   pct exec "$target_ct" -- bash -c "
     script='${var_app_dir}/scripts/updateguest.sh'
     if [ -f \"\$script\" ] && grep -q -- '--install-admin' \"\$script\"; then
-      git -c 'safe.directory=${var_app_dir}' -c core.hooksPath=/dev/null -C '${var_app_dir}' rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
+      git -c 'safe.directory=${var_app_dir}' -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C '${var_app_dir}' rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
       bash \"\$script\" --install-admin
     elif [ -f \"\$script\" ]; then
       install -m 755 \"\$script\" /usr/local/bin/updateguest

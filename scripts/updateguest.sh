@@ -40,6 +40,7 @@ Commands:
   repair     Fix ownership of the app and /etc/guest-portal, then restart
   restart    Restart the guest-portal service
   status     Show the checkout, service, and admin account
+  set-source Record the git URL and branch used for root installs
   uninstall  Remove the admin command and the login message
   version    Print the Guest Portal version
   help       Show this help
@@ -68,6 +69,7 @@ Examples:
   updateguest update -y
   updateguest update --dry-run
   updateguest status
+  updateguest set-source <url> <branch>
   updateguest uninstall -y
 EOF
 }
@@ -96,6 +98,10 @@ EOF
 
 log() {
   printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s\n' "$*" >&2
 }
 
 # --- install directory, admin command, login message -----------------------
@@ -262,18 +268,40 @@ gp_file_is_root_locked() {
   [[ $((8#$mode & 022)) -eq 0 ]]
 }
 
-# Git on a checkout root does not own. The safe.directory value is this
-# exact path only. Never safe.directory=* and never a global git config.
+# Every root git invocation uses this wrapper. It does not read system or
+# global git config, so url.*.insteadOf and pushInsteadOf cannot rewrite
+# the recorded source. Repo-local core.sshCommand, core.fsmonitor, and
+# ext helpers are overridden for this one command. safe.directory is the
+# exact checkout path when a repo is given. Never safe.directory=*.
+gp_git_clean() {
+  local home="${HOME:-/tmp}"
+  if gp_is_root; then
+    home="/var/lib/guest-portal/empty-home"
+    install -d -o root -g root -m 0700 "$home" 2>/dev/null || true
+  fi
+  timeout 30 env \
+    -u GIT_CONFIG_SYSTEM \
+    -u GIT_CONFIG_PARAMETERS \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_COUNT=0 \
+    GIT_TERMINAL_PROMPT=0 \
+    HOME="$home" \
+    git \
+    -c core.fsmonitor=false \
+    -c core.sshCommand=ssh \
+    -c core.hooksPath=/dev/null \
+    -c protocol.ext.allow=never \
+    -c protocol.file.allow=user \
+    -c http.lowSpeedLimit=1000 \
+    -c http.lowSpeedTime=20 \
+    "$@"
+}
+
 gp_git() {
   local repo="$1"
   shift
-  git \
-    -c "safe.directory=${repo}" \
-    -c core.hooksPath=/dev/null \
-    -c core.sshCommand=ssh \
-    -c protocol.file.allow=user \
-    -C "$repo" \
-    "$@"
+  gp_git_clean -c "safe.directory=${repo}" -C "$repo" "$@"
 }
 
 # Accept a source the service user cannot have swapped in:
@@ -442,9 +470,27 @@ gp_protect_settings_local() {
   return 0
 }
 
+gp_protect_source_conf() {
+  local file
+  file="$(gp_source_conf)"
+  if [[ ! -e "$file" && ! -L "$file" ]]; then
+    return 0
+  fi
+  if [[ -L "$file" || -L "$(dirname "$file")" ]]; then
+    warn "Leaving ${file} unchanged because it is a symlink."
+    return 0
+  fi
+  chmod 644 "$file" || return 1
+  if gp_is_root; then
+    chown root:root "$file"
+  fi
+  return 0
+}
+
 gp_chown_app_tree() {
   chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
   gp_protect_settings_local "${APP_PATH}"
+  gp_protect_source_conf
 }
 
 # Create settings.local when it is missing. Never overwrite a live value.
@@ -487,71 +533,187 @@ gp_source_mirror_dir() {
   printf '%s' /var/lib/guest-portal/source.git
 }
 
-# Fetch origin into the mirror and return the verified branch SHA.
-# Local commits that were never fetched from origin are not used.
-gp_fetch_verified_sha() {
-  local repo="$1"
-  local url branch remote_sha mirror sha
-  url="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
+gp_source_conf() {
+  printf '%s' /etc/guest-portal/source.conf
+}
+
+gp_valid_source_url() {
+  local url="$1"
   case "$url" in
-    ''|*$'\n'*|*' '*|*'safe.directory'*|*'*'*)
-      log "Warning: origin URL is missing or not usable for a verified fetch."
-      return 1
-      ;;
-    https://*|ssh://*|git@*|/*)
-      ;;
-    *)
-      log "Warning: origin URL scheme is not accepted for a verified fetch."
-      return 1
-      ;;
+    ''|*$'\n'*|*' '*|*'safe.directory'*) return 1 ;;
   esac
+  [[ "$url" != *'*'* ]] || return 1
+  case "$url" in
+    https://*|ssh://*|git@*|/*) return 0 ;;
+  esac
+  return 1
+}
+
+gp_valid_branch() {
+  local branch="$1"
+  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ "$branch" != *..* ]] || return 1
+  return 0
+}
+
+# Read url then branch from the root-owned record.
+gp_read_recorded_source() {
+  local file url branch
+  file="$(gp_source_conf)"
+  [[ -f "$file" && ! -L "$file" && ! -L "$(dirname "$file")" ]] || return 1
+  if gp_is_root && ! gp_file_is_root_locked "$file"; then
+    warn "Refusing to read ${file}: it is not a root-owned locked file."
+    return 1
+  fi
+  url="$(grep -E '^url=' "$file" | tail -n 1 || true)"
+  url="${url#url=}"
+  branch="$(grep -E '^branch=' "$file" | tail -n 1 || true)"
+  branch="${branch#branch=}"
+  gp_valid_source_url "$url" || return 1
+  gp_valid_branch "$branch" || return 1
+  printf '%s\n%s\n' "$url" "$branch"
+}
+
+gp_write_source_conf() {
+  local url="$1"
+  local branch="$2"
+  local file body
+  gp_valid_source_url "$url" || { warn "Refusing source URL."; return 1; }
+  gp_valid_branch "$branch" || { warn "Refusing source branch."; return 1; }
+  file="$(gp_source_conf)"
+  if [[ -L /etc/guest-portal || -L "$file" ]]; then
+    warn "Refusing to write ${file}: the path or its parent is a symlink."
+    return 1
+  fi
+  mkdir -p /etc/guest-portal
+  body="url=${url}
+branch=${branch}"
+  printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
+}
+
+# Record the checkout origin only when source.conf does not exist yet.
+gp_record_source_if_missing() {
+  local repo="$1"
+  local url branch
+  if [[ -f "$(gp_source_conf)" && ! -L "$(gp_source_conf)" ]]; then
+    return 0
+  fi
+  url="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
   branch="$(gp_git "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
   branch="${branch#origin/}"
-  if [[ -z "$branch" || "$branch" == "@{u}" || "$branch" == *"/"* ]]; then
+  if [[ -z "$branch" || "$branch" == '@{u}' ]]; then
     branch="main"
   fi
-  case "$branch" in
-    *..*|*[!A-Za-z0-9._-]*) branch="main" ;;
-  esac
-  local -a git_safe=()
-  if [[ "$url" == /* ]]; then
-    git_safe=(-c "safe.directory=${url}")
-  fi
-  remote_sha="$(GIT_TERMINAL_PROMPT=0 git "${git_safe[@]}" ls-remote "$url" "refs/heads/${branch}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
-  if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    log "Warning: could not read the origin branch for a verified fetch."
+  gp_write_source_conf "$url" "$branch"
+}
+
+# 0 when the checkout origin URL matches the recorded URL.
+gp_checkout_matches_recorded_source() {
+  local repo="$1"
+  local recorded checkout
+  if ! recorded="$(gp_read_recorded_source | head -n 1)"; then
+    warn "Refusing to update: no recorded source. Run: updateguest set-source <url> <branch>"
     return 1
   fi
+  checkout="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
+  if [[ "$checkout" != "$recorded" ]]; then
+    warn "Refusing to update: the checkout origin does not match the recorded source in /etc/guest-portal/source.conf."
+    warn "Run: updateguest set-source <url> <branch>"
+    return 1
+  fi
+  return 0
+}
+
+# Recreate a missing, empty, or damaged mirror. Never follow a symlink.
+gp_ensure_source_mirror() {
+  local mirror parent bare owner mode
   mirror="$(gp_source_mirror_dir)"
-  install -d -o root -g root -m 0755 "$(dirname "$mirror")"
-  if [[ ! -d "$mirror" ]]; then
-    git init --bare -q "$mirror"
-    chown -R root:root "$mirror"
-  fi
-  if ! GIT_TERMINAL_PROMPT=0 git --git-dir="$mirror" -c core.hooksPath=/dev/null "${git_safe[@]}" fetch --no-tags -q "$url" "+refs/heads/${branch}:refs/heads/${branch}"; then
-    log "Warning: verified fetch from origin failed."
+  parent="$(dirname "$mirror")"
+  if [[ -L "$mirror" || -L "$parent" ]]; then
+    warn "Refusing to use ${mirror}: the path or its parent is a symlink."
     return 1
   fi
-  sha="$(git --git-dir="$mirror" rev-parse "refs/heads/${branch}" 2>/dev/null || true)"
+  if [[ -e "$mirror" && ! -d "$mirror" ]]; then
+    rm -f "$mirror"
+  fi
+  if [[ -d "$mirror" ]]; then
+    bare="$(gp_git_clean --git-dir="$mirror" rev-parse --is-bare-repository 2>/dev/null || true)"
+    owner="$(stat -c '%u' "$mirror" 2>/dev/null || echo 1)"
+    mode="$(stat -c '%a' "$mirror" 2>/dev/null || echo 777)"
+    if [[ "$bare" != "true" || "$owner" != "0" || $((8#$mode & 022)) -ne 0 ]]; then
+      rm -rf "$mirror"
+    fi
+  fi
+  if [[ ! -d "$mirror" ]]; then
+    install -d -o root -g root -m 0755 "$parent"
+    gp_git_clean init --bare -q "$mirror"
+  fi
+  # A planted url.*.insteadOf in the mirror config would redirect the fetch.
+  # Rewrite the config from git init so only git's own bare-repo keys remain.
+  if [[ -L "${mirror}/config" ]]; then
+    rm -f "${mirror}/config"
+  fi
+  rm -f "${mirror}/config"
+  gp_git_clean init --bare -q "$mirror"
+  chown -R root:root "$mirror"
+  chmod 755 "$mirror"
+}
+
+# ls-remote of a local path still checks safe.directory. Pass only that path.
+gp_ls_remote_sha() {
+  local url="$1"
+  local branch="$2"
+  if [[ "$url" == /* ]]; then
+    gp_git_clean -c "safe.directory=${url}" ls-remote "$url" "refs/heads/${branch}"
+  else
+    gp_git_clean ls-remote "$url" "refs/heads/${branch}"
+  fi
+}
+
+# Stdout is only the SHA. Warnings go to stderr.
+gp_fetch_verified_sha() {
+  local repo="$1"
+  local recorded_url recorded_branch remote_sha mirror sha
+  if ! gp_checkout_matches_recorded_source "$repo"; then
+    return 1
+  fi
+  recorded_url="$(gp_read_recorded_source | head -n 1)"
+  recorded_branch="$(gp_read_recorded_source | tail -n 1)"
+  remote_sha="$(gp_ls_remote_sha "$recorded_url" "$recorded_branch" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+  if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    warn "Warning: could not read the recorded branch from the recorded source."
+    return 1
+  fi
+  gp_ensure_source_mirror || return 1
+  mirror="$(gp_source_mirror_dir)"
+  if [[ "$recorded_url" == /* ]]; then
+    if ! gp_git_clean -c "safe.directory=${recorded_url}" --git-dir="$mirror" fetch --no-tags -q "$recorded_url" "+refs/heads/${recorded_branch}:refs/heads/${recorded_branch}"; then
+      warn "Warning: verified fetch from the recorded source failed."
+      return 1
+    fi
+  elif ! gp_git_clean --git-dir="$mirror" fetch --no-tags -q "$recorded_url" "+refs/heads/${recorded_branch}:refs/heads/${recorded_branch}"; then
+    warn "Warning: verified fetch from the recorded source failed."
+    return 1
+  fi
+  sha="$(gp_git_clean --git-dir="$mirror" rev-parse "refs/heads/${recorded_branch}" 2>/dev/null || true)"
   if [[ "$sha" != "$remote_sha" ]]; then
-    log "Warning: fetched ref does not match origin."
+    warn "Warning: fetched ref does not match the recorded source."
     return 1
   fi
   printf '%s' "$sha"
 }
 
-# Install one path from the verified origin commit, not from the working tree.
-gp_install_verified_path() {
-  local repo="$1"
+# Install one path from an already fetched SHA. Does not fetch again.
+gp_install_verified_blob() {
+  local sha="$1"
   local relpath="$2"
   local dest="$3"
   local mode="$4"
-  local sha tmp
-  sha="$(gp_fetch_verified_sha "$repo")" || return 1
+  local tmp
   tmp="$(mktemp "$(dirname "$(gp_source_mirror_dir)")/stage.XXXXXX")"
-  if ! git --git-dir="$(gp_source_mirror_dir)" -c core.hooksPath=/dev/null show "${sha}:${relpath}" > "$tmp"; then
+  if ! gp_git_clean --git-dir="$(gp_source_mirror_dir)" show "${sha}:${relpath}" > "$tmp"; then
     rm -f "$tmp"
-    log "Warning: ${relpath} is not in the verified origin commit."
+    warn "Warning: ${relpath} is not in the verified commit."
     return 1
   fi
   if [[ ! -s "$tmp" ]]; then
@@ -571,21 +733,28 @@ gp_install_verified_path() {
 }
 
 # Install or refresh the admin command and the login message. Idempotent.
-# The source is always the checkout's scripts/updateguest.sh, never $0.
-# A same-file copy is skipped. Failure is a warning for the caller, which
-# must still restart the service. Root installs blobs from a verified fetch
-# of origin, not from the working tree. Never installs a command named update.
+# The installed command is never the copy source. A same-file copy is skipped.
+# Failure is a warning for the caller, which must still restart the service.
+# Root installs blobs from one verified fetch of the recorded source, not
+# from the working tree or from the checkout's origin URL. Never installs
+# a command named update.
 gp_install_admin_surfaces() {
-  local dir src_script motd_dir failed=0
+  local dir src_script motd_dir failed=0 sha
   dir="${APP_PATH:-}"
   if [[ -z "$dir" ]]; then
     dir="$(gp_configured_install_dir)"
   fi
   src_script="${dir}/scripts/updateguest.sh"
   if gp_is_root && [[ -d "${dir}/.git" ]]; then
-    gp_install_verified_path "$dir" "scripts/updateguest.sh" /usr/local/bin/updateguest 755 || failed=1
-    gp_install_verified_path "$dir" "scripts/motd/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
-    gp_install_verified_path "$dir" "scripts/motd/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
+    if ! sha="$(gp_fetch_verified_sha "$dir")"; then
+      failed=1
+    elif [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+      failed=1
+    else
+      gp_install_verified_blob "$sha" "scripts/updateguest.sh" /usr/local/bin/updateguest 755 || failed=1
+      gp_install_verified_blob "$sha" "scripts/motd/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
+      gp_install_verified_blob "$sha" "scripts/motd/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
+    fi
   else
     if [[ ! -f "$src_script" || -L "$src_script" ]]; then
       log "Warning: checkout script ${src_script} is missing."
@@ -623,7 +792,8 @@ gp_remove_admin_surfaces() {
 # during status and update, never at login. Errors stay off the terminal
 # so a remote URL cannot leak into the output.
 gp_refresh_update_cache() {
-  local dir cache state local_sha remote_sha remote_ref now tmp cache_dir upstream
+  local dir cache state local_sha remote_sha now tmp cache_dir
+  local recorded_url="" recorded_branch=""
   dir="${APP_PATH:-}"
   if [[ -z "$dir" ]]; then
     dir="$(gp_configured_install_dir)"
@@ -631,26 +801,11 @@ gp_refresh_update_cache() {
   state="unknown"
   local_sha=""
   remote_sha=""
-  remote_ref="refs/heads/main"
   if [[ -d "${dir}/.git" ]]; then
-    local_sha="$(git -c "safe.directory=${dir}" -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
-    upstream="$(git -c "safe.directory=${dir}" -C "${dir}" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-    case "$upstream" in
-      origin/*)
-        remote_ref="refs/heads/${upstream#origin/}"
-        ;;
-    esac
-    # Reject traversal and anything that is not a branch ref. stderr stays
-    # discarded so a remote URL cannot leak into the status output.
-    case "$remote_ref" in
-      *..*) remote_ref="refs/heads/main" ;;
-      refs/heads/[A-Za-z0-9._/-]*) ;;
-      *) remote_ref="refs/heads/main" ;;
-    esac
-    if command -v timeout >/dev/null 2>&1; then
-      remote_sha="$(GIT_TERMINAL_PROMPT=0 timeout 8 git -c "safe.directory=${dir}" -C "${dir}" ls-remote --heads origin "${remote_ref}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
-    else
-      remote_sha="$(GIT_TERMINAL_PROMPT=0 git -c "safe.directory=${dir}" -C "${dir}" ls-remote --heads origin "${remote_ref}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+    local_sha="$(gp_git "$dir" rev-parse HEAD 2>/dev/null || true)"
+    if recorded_url="$(gp_read_recorded_source | head -n 1)"; then
+      recorded_branch="$(gp_read_recorded_source | tail -n 1)"
+      remote_sha="$(gp_ls_remote_sha "$recorded_url" "$recorded_branch" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
     fi
     if [[ "$local_sha" =~ ^[0-9a-f]{40}$ && "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
       if [[ "$local_sha" == "$remote_sha" ]]; then
@@ -776,7 +931,7 @@ pull_ff_only() {
   local err_file status
   err_file="$(mktemp)"
   status=0
-  run_as_app_user "cd '${APP_PATH}' && git pull --ff-only" 2>"$err_file" || status=$?
+  run_as_app_user "cd '${APP_PATH}' && timeout 30 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never pull --ff-only" 2>"$err_file" || status=$?
   if [[ -s "$err_file" ]]; then
     cat "$err_file" >&2
   fi
@@ -1056,7 +1211,12 @@ run_update() {
   require_root
   require_app
 
-  if [[ "$ASSUME_YES" != "true" && "$DRY_RUN" != "true" ]]; then
+  local skip_code_update=0
+  if gp_is_root && ! gp_checkout_matches_recorded_source "${APP_PATH}"; then
+    skip_code_update=1
+  fi
+
+  if [[ "$ASSUME_YES" != "true" && "$DRY_RUN" != "true" && "$skip_code_update" -eq 0 ]]; then
     log "This will update Guest Portal in ${APP_PATH}, run npm install, fix ownership,"
     if [[ "$NO_RESTART" == "true" ]]; then
       log "and leave the ${SERVICE_NAME} service running without a restart."
@@ -1078,6 +1238,7 @@ run_update() {
   log "Application path: ${APP_PATH}"
   log ""
 
+  if [[ "$skip_code_update" -eq 0 ]]; then
   run_step "Fixing ownership..." gp_chown_app_tree
   ensure_git_safe_directory "${APP_PATH}"
   pull_latest_code
@@ -1095,6 +1256,7 @@ run_update() {
     if ! run_step "Refreshing admin command and login message..." gp_install_admin_surfaces; then
       log "Warning: admin command refresh failed. The service restart will still run."
     fi
+  fi
   fi
 
   if [[ "$NO_RESTART" != "true" ]]; then
@@ -1256,6 +1418,20 @@ run_admin() {
   done
 }
 
+run_set_source() {
+  local url="${1:-}"
+  local branch="${2:-}"
+  if [[ -z "$url" || -z "$branch" || "$url" == "-h" || "$url" == "--help" ]]; then
+    log "Usage: updateguest set-source <url> <branch>"
+    log "Records the git URL and branch in /etc/guest-portal/source.conf."
+    log "Root installs use only that file. The checkout origin must match it."
+    return 0
+  fi
+  require_root
+  gp_write_source_conf "$url" "$branch"
+  log "Recorded source branch ${branch}."
+}
+
 run_uninstall() {
   reset_action_flags
   while [[ $# -gt 0 ]]; do
@@ -1350,6 +1526,10 @@ dispatch() {
       fi
       run_status
       ;;
+    set-source)
+      shift
+      run_set_source "$@"
+      ;;
     uninstall)
       shift
       run_uninstall "$@"
@@ -1374,6 +1554,9 @@ gp_cli_main() {
   if [[ "${1:-}" == "--install-admin" ]]; then
     gp_reexec_as_root "$@"
     require_root
+    if [[ -d "$(gp_configured_install_dir)/.git" ]]; then
+      gp_record_source_if_missing "$(gp_configured_install_dir)" || true
+    fi
     gp_install_admin_surfaces
     return 0
   fi

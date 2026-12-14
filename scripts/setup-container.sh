@@ -77,7 +77,7 @@ install_updateguest_command() {
   local script="${var_app_dir}/scripts/updateguest.sh"
   if [[ -f "$script" ]]; then
     # Scoped to this checkout. Do not set safe.directory=*.
-    git -c "safe.directory=${var_app_dir}" -c core.hooksPath=/dev/null -C "${var_app_dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
+    git -c "safe.directory=${var_app_dir}" -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "${var_app_dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
     bash "$script" --install-admin
   fi
 }
