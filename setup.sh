@@ -123,9 +123,15 @@ var_unprivileged=1
 
 install_updateguest_command() {
   local target_ct="$1"
+  # --install-admin refreshes updateguest and the login message, and refuses
+  # to overwrite a same-named file that is not ours. Older checkouts only
+  # have the plain install.
   pct exec "$target_ct" -- bash -c "
-    if [ -f '${var_app_dir}/scripts/updateguest.sh' ]; then
-      install -m 755 '${var_app_dir}/scripts/updateguest.sh' /usr/local/bin/updateguest
+    script='${var_app_dir}/scripts/updateguest.sh'
+    if [ -f \"\$script\" ] && grep -q -- '--install-admin' \"\$script\"; then
+      bash \"\$script\" --install-admin
+    elif [ -f \"\$script\" ]; then
+      install -m 755 \"\$script\" /usr/local/bin/updateguest
     fi
   " >/dev/null 2>&1
 }

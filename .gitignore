@@ -12,6 +12,8 @@ nohup.out
 
 # Local configuration, secrets, and persisted app state
 docs/LOCAL_SITE.md
+# Live install values. settings.local.example is the committed template.
+settings.local
 .env
 .env.*
 !.env.example

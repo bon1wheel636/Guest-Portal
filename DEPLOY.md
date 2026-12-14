@@ -258,7 +258,7 @@ The menu needs a terminal. Use `pct enter <ctid>` and then `updateguest`.
 1. `git pull --ff-only` in `/opt/guest-portal` as the `guestportal` service user
 2. Run `npm install` as `guestportal`
 3. Ensure upload directories and ownership are correct
-4. Refresh the `updateguest` command itself
+4. Refresh the `updateguest` command and the login message
 5. Restart the `guest-portal` service
 
 If you see `detected dubious ownership` when running `updateguest` as root on an older script, upgrade `updateguest` from the latest repo or run:
@@ -272,7 +272,11 @@ If `updateguest` stops with `Your local changes to the following files would be 
 
 ```bash
 su -s /bin/bash -c 'cd /opt/guest-portal && git checkout -- package-lock.json && git pull --ff-only && npm install && git checkout -- package-lock.json' guestportal
-install -m 755 /opt/guest-portal/scripts/updateguest.sh /usr/local/bin/updateguest
+if grep -q -- '--install-admin' /opt/guest-portal/scripts/updateguest.sh; then
+  bash /opt/guest-portal/scripts/updateguest.sh --install-admin
+else
+  install -m 755 /opt/guest-portal/scripts/updateguest.sh /usr/local/bin/updateguest
+fi
 systemctl restart guest-portal
 ```
 
@@ -337,7 +341,11 @@ See [BACKUP.md](BACKUP.md) for config backup, restore, and NAS permission checks
 | Path | Description |
 |------|-------------|
 | `/opt/guest-portal/` | Application code |
-| `/usr/local/bin/updateguest` | In-container maintenance menu and update command |
+| `/usr/local/bin/updateguest` | Admin command: maintenance menu, update, and status |
+| `/opt/guest-portal/settings.local` | Untracked install directory and login-message opt-out (`GUEST_PORTAL_MOTD=0`) |
+| `/etc/update-motd.d/90-guest-portal` | Login note script (quiet unless an interactive root shell sources it) |
+| `/etc/profile.d/guest-portal-motd.sh` | Shows the login note for interactive root shells |
+| `/var/cache/guest-portal/update-check` | Cached update answer (`yes`, `no`, or `unknown`) and when it was checked |
 | `/etc/guest-portal/config.json` | Admin credentials, upload path, settings |
 | `/etc/guest-portal/storage.json` | Rooms and guest data |
 | `/etc/guest-portal/sessions.json` | Active session codes |

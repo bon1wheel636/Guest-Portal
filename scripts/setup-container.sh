@@ -75,7 +75,7 @@ prompt_yes_no() {
 
 install_updateguest_command() {
   if [[ -f "${var_app_dir}/scripts/updateguest.sh" ]]; then
-    install -m 755 "${var_app_dir}/scripts/updateguest.sh" /usr/local/bin/updateguest
+    bash "${var_app_dir}/scripts/updateguest.sh" --install-admin
   fi
 }
 
@@ -104,6 +104,10 @@ bootstrap_required_scripts() {
 
 install_updateguest_from_path() {
   local source_path="$1"
+  if [[ -f "$source_path" ]] && grep -q -- '--install-admin' "$source_path"; then
+    bash "$source_path" --install-admin
+    return 0
+  fi
   install -m 755 "${source_path}" /usr/local/bin/updateguest
 }
 
@@ -145,7 +149,8 @@ refresh_repository_checkout() {
     if ! run_as_app_user "cd '${var_app_dir}' && git pull --ff-only"; then
       echo -e "${INFO}${YW}Local checkout changes blocked git pull. Restoring tracked files and retrying.${CL}"
       run_as_app_user "cd '${var_app_dir}' && git checkout -- ." || true
-      run_as_app_user "cd '${var_app_dir}' && git clean -fd -e uploads" || true
+      # Keep settings.local. It is the untracked file of live install values.
+      run_as_app_user "cd '${var_app_dir}' && git clean -fd -e uploads -e settings.local" || true
       discard_installer_script_changes
       if ! run_as_app_user "cd '${var_app_dir}' && git pull --ff-only"; then
         msg_error "Could not git pull in ${var_app_dir}; downloading required helper scripts instead."

@@ -252,7 +252,8 @@ gp_reset_application_code() {
     run_as_app_user "cd '${gp_app_dir}' && git reset --hard origin/main" >/dev/null 2>&1 \
       || run_as_app_user "cd '${gp_app_dir}' && git reset --hard HEAD" >/dev/null 2>&1 \
       || true
-    run_as_app_user "cd '${gp_app_dir}' && git clean -fd -e uploads" >/dev/null 2>&1 || true
+    # Keep settings.local. It is the untracked file of live install values.
+    run_as_app_user "cd '${gp_app_dir}' && git clean -fd -e uploads -e settings.local" >/dev/null 2>&1 || true
     msg_ok "Application checkout reset"
   fi
 

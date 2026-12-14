@@ -1,6 +1,13 @@
 #!/bin/bash
+# guest-portal-managed-command
 # Guest Portal in-container maintenance utility.
 # Run as root inside the Guest Portal LXC: updateguest
+#
+# This file is the admin command. Installers copy it to /usr/local/bin/updateguest.
+# Do not also install a command named update: community-scripts already uses that name.
+#
+# GUEST_PORTAL_VERSION is only the fallback when package.json cannot be read.
+# Keep it identical to package.json. The running app version is package.json.
 
 set -euo pipefail
 
@@ -9,6 +16,10 @@ APP_USER="guestportal"
 APP_GROUP="guestportal"
 LEGACY_DIR="/root/guest-portal"
 SERVICE_NAME="guest-portal"
+GUEST_PORTAL_VERSION="1.4.0"
+# Directory containing this script. /usr/local/bin when the command is installed,
+# scripts/ when it is run from a checkout.
+GP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CONFIG_DIR="${CONFIG_DIR:-/etc/guest-portal}"
 DRY_RUN=false
@@ -20,6 +31,8 @@ usage() {
 Usage: updateguest [command] [options]
 
 With no command, in a terminal, show the maintenance menu.
+Run it from any directory. Without root, it prints a short message and
+re-runs itself through sudo.
 
 Commands:
   update     Pull code, install dependencies, fix ownership, and restart
@@ -27,6 +40,8 @@ Commands:
   repair     Fix ownership of the app and /etc/guest-portal, then restart
   restart    Restart the guest-portal service
   status     Show the checkout, service, and admin account
+  uninstall  Remove the admin command and the login message
+  version    Print the Guest Portal version
   help       Show this help
 
 Update options:
@@ -42,11 +57,18 @@ Existing update flags still work:
   updateguest -y
   updateguest --dry-run
 
+The install directory is GUEST_PORTAL_DIR in settings.local (not committed).
+When that value is missing or unsafe, the command uses /opt/guest-portal.
+Set GUEST_PORTAL_MOTD=0 in that file to hide the login message.
+
 Examples:
   updateguest
+  updateguest --help
+  updateguest --version
   updateguest update -y
   updateguest update --dry-run
   updateguest status
+  updateguest uninstall -y
 EOF
 }
 
@@ -74,6 +96,328 @@ EOF
 
 log() {
   printf '%s\n' "$*"
+}
+
+# --- install directory, admin command, login message -----------------------
+# settings.local is the untracked file of live values. It is never sourced:
+# a value with command substitution must not run. Only two keys are read.
+
+gp_update_cache_file() {
+  printf '%s\n' "${GUEST_PORTAL_UPDATE_CACHE:-/var/cache/guest-portal/update-check}"
+}
+
+gp_effective_uid() {
+  # GUEST_PORTAL_CLI_TEST is set only by the admin-command tests.
+  if [[ "${GUEST_PORTAL_CLI_TEST:-}" == "1" && -n "${GUEST_PORTAL_CLI_UID:-}" ]]; then
+    printf '%s\n' "${GUEST_PORTAL_CLI_UID}"
+    return 0
+  fi
+  id -u
+}
+
+gp_valid_install_dir() {
+  local dir="$1"
+  [[ "$dir" == /* ]] || return 1
+  [[ "$dir" != *..* ]] || return 1
+  [[ "$dir" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  return 0
+}
+
+# Print one settings value. Empty and return 1 when the key is missing or unsafe.
+gp_read_setting() {
+  local key="$1"
+  local file="$2"
+  local line val
+  [[ -f "$file" ]] || return 1
+  line="$(grep -E "^[[:space:]]*${key}=" "$file" 2>/dev/null | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+  val="${line#*=}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+    val="${val:1:${#val}-2}"
+  elif [[ "$val" == \'*\' && "$val" == *\' ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+  # Match the characters literally. They must not be expanded.
+  # shellcheck disable=SC2016
+  case "$val" in
+    *'$('*|*'`'*|*$'\n'*) return 1 ;;
+  esac
+  printf '%s' "$val"
+}
+
+# Echo the install directory. Explicit GUEST_PORTAL_SETTINGS wins for tests
+# and for operators who point at a copy of the file. Otherwise look beside
+# this checkout, then the default path, then the legacy path.
+gp_install_dir_from_settings() {
+  local file dir
+  if [[ -n "${GUEST_PORTAL_SETTINGS:-}" ]]; then
+    [[ -f "${GUEST_PORTAL_SETTINGS}" ]] || return 1
+    dir="$(gp_read_setting GUEST_PORTAL_DIR "${GUEST_PORTAL_SETTINGS}" || true)"
+    if gp_valid_install_dir "$dir"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    return 1
+  fi
+  local candidate
+  for candidate in \
+    "${GP_SCRIPT_DIR}/../settings.local" \
+    "${APP_DIR}/settings.local" \
+    "${LEGACY_DIR}/settings.local"
+  do
+    [[ -f "$candidate" ]] || continue
+    dir="$(gp_read_setting GUEST_PORTAL_DIR "$candidate" || true)"
+    if gp_valid_install_dir "$dir"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+gp_configured_install_dir() {
+  local configured
+  configured="$(gp_install_dir_from_settings || true)"
+  if [[ -n "$configured" ]]; then
+    printf '%s' "$configured"
+    return 0
+  fi
+  printf '%s' "${GUEST_PORTAL_DEFAULT_DIR:-$APP_DIR}"
+}
+
+gp_read_package_version() {
+  local dir="$1"
+  local ver=""
+  [[ -f "${dir}/package.json" ]] || return 1
+  ver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "${dir}/package.json" | head -n 1 || true)"
+  [[ -n "$ver" ]] || return 1
+  printf '%s' "$ver"
+}
+
+gp_print_version() {
+  local dir ver=""
+  dir="$(gp_configured_install_dir)"
+  ver="$(gp_read_package_version "$dir" || true)"
+  if [[ -z "$ver" ]]; then
+    ver="${GUEST_PORTAL_VERSION}"
+  fi
+  printf 'updateguest %s\n' "$ver"
+}
+
+# True when this path is a Guest Portal file we are allowed to replace.
+# The sentence match covers copies installed before the marker existed.
+gp_path_is_ours() {
+  local path="$1"
+  [[ -f "$path" ]] || return 1
+  if grep -q 'guest-portal-managed-command' "$path" 2>/dev/null; then
+    return 0
+  fi
+  if grep -q 'Guest Portal in-container maintenance utility' "$path" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+# Copy src onto dest. A same-named file that is not ours is left alone.
+gp_install_managed_copy() {
+  local src="$1"
+  local dest="$2"
+  local mode="${3:-755}"
+  if [[ ! -f "$src" ]]; then
+    log "Skip ${dest}: source ${src} is missing."
+    return 0
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    if ! gp_path_is_ours "$dest"; then
+      log "Leaving ${dest} unchanged because it is not a Guest Portal file."
+      return 0
+    fi
+  fi
+  mkdir -p "$(dirname "$dest")"
+  install -m "$mode" "$src" "$dest"
+}
+
+gp_remove_managed_file() {
+  local path="$1"
+  if [[ -e "$path" || -L "$path" ]]; then
+    if gp_path_is_ours "$path"; then
+      rm -f "$path"
+      log "Removed ${path}"
+    else
+      log "Leaving ${path} unchanged because it is not a Guest Portal file."
+    fi
+  fi
+}
+
+gp_motd_source_dir() {
+  if [[ -f "${GP_SCRIPT_DIR}/motd/guest-portal-motd" ]]; then
+    printf '%s' "${GP_SCRIPT_DIR}/motd"
+    return 0
+  fi
+  local dir
+  dir="$(gp_configured_install_dir)"
+  if [[ -f "${dir}/scripts/motd/guest-portal-motd" ]]; then
+    printf '%s' "${dir}/scripts/motd"
+    return 0
+  fi
+  return 1
+}
+
+# Create settings.local when it is missing. Never overwrite a live value.
+gp_ensure_settings_local() {
+  local dir="$1"
+  local file
+  gp_valid_install_dir "$dir" || return 0
+  [[ -d "$dir" ]] || return 0
+  file="${dir}/settings.local"
+  if [[ ! -e "$file" ]]; then
+    cat > "$file" <<EOF
+# Local Guest Portal settings. This file is not committed.
+# Set GUEST_PORTAL_MOTD=0 to hide the login message.
+GUEST_PORTAL_DIR=${dir}
+GUEST_PORTAL_MOTD=1
+EOF
+    chmod 644 "$file" 2>/dev/null || true
+    return 0
+  fi
+  [[ -f "$file" ]] || return 0
+  if ! grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
+    printf 'GUEST_PORTAL_DIR=%s\n' "$dir" >> "$file" || true
+  fi
+  return 0
+}
+
+# Install or refresh the admin command and the login message. Idempotent.
+# Refuses to replace a same-named file that is not ours, and never installs
+# a command named "update".
+gp_install_admin_surfaces() {
+  local src_script motd_dir dir
+  src_script="${BASH_SOURCE[0]}"
+  if [[ -f "${GP_SCRIPT_DIR}/updateguest.sh" ]]; then
+    src_script="${GP_SCRIPT_DIR}/updateguest.sh"
+  fi
+  gp_install_managed_copy "$src_script" /usr/local/bin/updateguest 755
+  motd_dir="$(gp_motd_source_dir || true)"
+  if [[ -n "$motd_dir" ]]; then
+    gp_install_managed_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755
+    gp_install_managed_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644
+  else
+    log "Login message files were not found; the admin command was still refreshed."
+  fi
+  dir="$(gp_configured_install_dir)"
+  gp_ensure_settings_local "$dir"
+  return 0
+}
+
+gp_remove_admin_surfaces() {
+  local cache
+  gp_remove_managed_file /usr/local/bin/updateguest
+  gp_remove_managed_file /etc/update-motd.d/90-guest-portal
+  gp_remove_managed_file /etc/profile.d/guest-portal-motd.sh
+  cache="$(gp_update_cache_file)"
+  rm -f "$cache" 2>/dev/null || true
+  return 0
+}
+
+# Write yes/no/unknown for the login message. Network only happens here,
+# during status and update, never at login. Errors stay off the terminal
+# so a remote URL cannot leak into the output.
+gp_refresh_update_cache() {
+  local dir cache state local_sha remote_sha remote_ref now tmp cache_dir upstream
+  dir="${APP_PATH:-}"
+  if [[ -z "$dir" ]]; then
+    dir="$(gp_configured_install_dir)"
+  fi
+  state="unknown"
+  local_sha=""
+  remote_sha=""
+  remote_ref="refs/heads/main"
+  if [[ -d "${dir}/.git" ]]; then
+    local_sha="$(git -c "safe.directory=${dir}" -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
+    upstream="$(git -c "safe.directory=${dir}" -C "${dir}" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+    case "$upstream" in
+      origin/*)
+        remote_ref="refs/heads/${upstream#origin/}"
+        ;;
+    esac
+    # Reject traversal and anything that is not a branch ref. stderr stays
+    # discarded so a remote URL cannot leak into the status output.
+    case "$remote_ref" in
+      *..*) remote_ref="refs/heads/main" ;;
+      refs/heads/[A-Za-z0-9._/-]*) ;;
+      *) remote_ref="refs/heads/main" ;;
+    esac
+    if command -v timeout >/dev/null 2>&1; then
+      remote_sha="$(GIT_TERMINAL_PROMPT=0 timeout 8 git -c "safe.directory=${dir}" -C "${dir}" ls-remote --heads origin "${remote_ref}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+    else
+      remote_sha="$(GIT_TERMINAL_PROMPT=0 git -c "safe.directory=${dir}" -C "${dir}" ls-remote --heads origin "${remote_ref}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+    fi
+    if [[ "$local_sha" =~ ^[0-9a-f]{40}$ && "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
+      if [[ "$local_sha" == "$remote_sha" ]]; then
+        state="no"
+      else
+        state="yes"
+      fi
+    fi
+  fi
+  cache="$(gp_update_cache_file)"
+  cache_dir="$(dirname "$cache")"
+  mkdir -p "$cache_dir" 2>/dev/null || return 0
+  now="$(date +%s)"
+  tmp="$(mktemp "${cache_dir}/update-check.XXXXXX")"
+  printf 'state=%s\nchecked_epoch=%s\n' "$state" "$now" > "$tmp"
+  chmod 644 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$cache"
+  return 0
+}
+
+gp_cached_update_state() {
+  local cache line state
+  cache="$(gp_update_cache_file)"
+  state="unknown"
+  if [[ -f "$cache" ]]; then
+    line="$(grep -E '^state=(yes|no|unknown)$' "$cache" 2>/dev/null | tail -n 1 || true)"
+    if [[ -n "$line" ]]; then
+      state="${line#state=}"
+    fi
+  fi
+  printf '%s' "$state"
+}
+
+# Not root: say so, then re-exec the same arguments through sudo.
+# GUEST_PORTAL_SUDO_REEXEC stops a second hop if sudo did not raise privileges.
+gp_reexec_as_root() {
+  local uid sudo_bin
+  uid="$(gp_effective_uid)"
+  if [[ "$uid" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${GUEST_PORTAL_SUDO_REEXEC:-}" == "1" ]]; then
+    log "Error: updateguest must be run as root inside the Guest Portal container."
+    exit 1
+  fi
+  log "Guest Portal admin needs root. Re-running with sudo..."
+  sudo_bin="sudo"
+  if [[ "${GUEST_PORTAL_CLI_TEST:-}" == "1" && -n "${GUEST_PORTAL_CLI_SUDO_BIN:-}" ]]; then
+    sudo_bin="${GUEST_PORTAL_CLI_SUDO_BIN}"
+  fi
+  if [[ ! -x "$sudo_bin" ]] && ! command -v "$sudo_bin" >/dev/null 2>&1; then
+    log "Guest Portal admin needs root. sudo was not found; run this command as root."
+    exit 1
+  fi
+  exec "$sudo_bin" -- env GUEST_PORTAL_SUDO_REEXEC=1 "$0" "$@"
+}
+
+gp_args_request_help() {
+  case "${1:-}" in
+    -h|--help|help) return 0 ;;
+  esac
+  case "${2:-}" in
+    -h|--help) return 0 ;;
+  esac
+  return 1
 }
 
 run_as_app_user() {
@@ -114,7 +458,8 @@ discard_known_checkout_drift() {
 discard_blocking_checkout_changes() {
   # Guest data lives in /etc/guest-portal and under gitignored uploads/.
   run_as_app_user "cd '${APP_PATH}' && git checkout -- ." || true
-  run_as_app_user "cd '${APP_PATH}' && git clean -fd -e uploads" || true
+  # settings.local is the untracked live-values file. git clean must keep it.
+  run_as_app_user "cd '${APP_PATH}' && git clean -fd -e uploads -e settings.local" || true
   discard_known_checkout_drift
 }
 
@@ -198,7 +543,13 @@ run_step() {
 }
 
 resolve_app_dir() {
-  if [[ -d "${APP_DIR}/.git" ]]; then
+  local configured
+  configured="$(gp_configured_install_dir)"
+  if [[ -d "${configured}/.git" ]]; then
+    printf '%s' "$configured"
+    return 0
+  fi
+  if [[ "$configured" != "$APP_DIR" && -d "${APP_DIR}/.git" ]]; then
     printf '%s' "$APP_DIR"
     return 0
   fi
@@ -436,7 +787,7 @@ run_update() {
   run_step "Finalizing ownership..." chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
 
   if [[ -f "${APP_PATH}/scripts/updateguest.sh" ]]; then
-    run_step "Refreshing updateguest command..." install -m 755 "${APP_PATH}/scripts/updateguest.sh" /usr/local/bin/updateguest
+    run_step "Refreshing admin command and login message..." gp_install_admin_surfaces
   fi
 
   if [[ "$NO_RESTART" != "true" ]]; then
@@ -448,6 +799,8 @@ run_update() {
     log "Dry run complete. No changes were made."
     return 0
   fi
+
+  gp_refresh_update_cache || true
 
   log ""
   log "Update complete."
@@ -471,9 +824,11 @@ run_status() {
   fi
   account="$(admin_account_state)"
   user="$(read_admin_user || true)"
+  gp_refresh_update_cache || true
   log "Application path: ${APP_PATH}"
   log "Commit: ${commit:-unknown}"
   log "Service: ${service_state}"
+  log "Update available: $(gp_cached_update_state)"
   log "Admin account: ${account}"
   if [[ -n "$user" ]]; then
     log "Admin user: ${user}"
@@ -594,6 +949,33 @@ run_admin() {
   done
 }
 
+run_uninstall() {
+  reset_action_flags
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes) ASSUME_YES=true; shift ;;
+      -h|--help)
+        log "Usage: updateguest uninstall [-y]"
+        log "Removes the admin command and the login message."
+        log "Application files, /etc/guest-portal, and guest uploads stay in place."
+        return 0
+        ;;
+      *)
+        log "Unknown option: $1"
+        return 1
+        ;;
+    esac
+  done
+  require_root
+  if ! confirm_action "Remove the updateguest command and the login message?"; then
+    log "Uninstall cancelled."
+    return 0
+  fi
+  gp_remove_admin_surfaces
+  log "Removed the Guest Portal admin command and login message."
+  log "Application files, /etc/guest-portal, and guest uploads were left in place."
+}
+
 run_menu() {
   require_terminal
   while true; do
@@ -661,6 +1043,13 @@ dispatch() {
       fi
       run_status
       ;;
+    uninstall)
+      shift
+      run_uninstall "$@"
+      ;;
+    --version|version)
+      gp_print_version
+      ;;
     --dry-run|--no-restart|-y|--yes)
       run_update "$@"
       ;;
@@ -672,6 +1061,28 @@ dispatch() {
   esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+gp_cli_main() {
+  # Help and version work without root. Every other invocation re-execs
+  # through sudo first, with the original arguments unchanged.
+  if [[ "${1:-}" == "--install-admin" ]]; then
+    gp_reexec_as_root "$@"
+    gp_install_admin_surfaces
+    return 0
+  fi
+  case "${1:-}" in
+    --version|version)
+      gp_print_version
+      return 0
+      ;;
+  esac
+  if gp_args_request_help "$@"; then
+    dispatch "$@"
+    return 0
+  fi
+  gp_reexec_as_root "$@"
   dispatch "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  gp_cli_main "$@"
 fi

@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# Admin command and login-message tests. No root, no network, no running server.
+# Usage: bash scripts/test-admin-cli.sh
+
+set -euo pipefail
+
+WORKSPACE="$(cd "$(dirname "$0")/.." && pwd)"
+CLI="${WORKSPACE}/scripts/updateguest.sh"
+MOTD="${WORKSPACE}/scripts/motd/guest-portal-motd"
+PROFILE="${WORKSPACE}/scripts/motd/guest-portal-profile.sh"
+
+PASSED=0
+FAILED=0
+
+pass() {
+  echo "PASS: $1"
+  PASSED=$((PASSED + 1))
+}
+
+fail() {
+  echo "FAIL: $1" >&2
+  FAILED=$((FAILED + 1))
+}
+
+assert_eq() {
+  local desc="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    pass "$desc"
+  else
+    fail "$desc (expected '${expected}', got '${actual}')"
+  fi
+}
+
+assert_contains() {
+  local desc="$1" haystack="$2" needle="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    pass "$desc"
+  else
+    fail "$desc (missing '${needle}')"
+  fi
+}
+
+assert_not_contains() {
+  local desc="$1" haystack="$2" needle="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    fail "$desc (unexpected '${needle}')"
+  else
+    pass "$desc"
+  fi
+}
+
+# shellcheck source=/dev/null
+source "$CLI"
+
+test_version_files_match() {
+  local pkg script
+  pkg="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORKSPACE}/package.json" | head -n 1)"
+  script="$(sed -n 's/^GUEST_PORTAL_VERSION="\([^"]*\)".*/\1/p' "$CLI" | head -n 1)"
+  assert_eq "package.json version is 1.4.0" "1.4.0" "$pkg"
+  assert_eq "script fallback version matches package.json" "$pkg" "$script"
+}
+
+test_help_and_version_without_root() {
+  local help version
+  help="$(bash "$CLI" --help)"
+  assert_contains "help lists updateguest update -y" "$help" "updateguest update -y"
+  assert_contains "help lists --version" "$help" "--version"
+  assert_contains "help lists status" "$help" "updateguest status"
+  assert_not_contains "help does not re-exec sudo" "$help" "Re-running with sudo"
+  version="$(bash "$CLI" --version)"
+  assert_contains "version prints the fallback" "$version" "updateguest 1.4.0"
+  assert_not_contains "version does not re-exec sudo" "$version" "Re-running with sudo"
+
+  local app settings out
+  app="$(mktemp -d)"
+  settings="$(mktemp)"
+  printf '{\n  "version": "9.9.9"\n}\n' > "${app}/package.json"
+  printf 'GUEST_PORTAL_DIR=%s\n' "$app" > "$settings"
+  out="$(GUEST_PORTAL_SETTINGS="$settings" bash "$CLI" version)"
+  assert_eq "version reads package.json from the configured install dir" "updateguest 9.9.9" "$out"
+  rm -rf "$app" "$settings"
+}
+
+test_argument_passthrough() {
+  local recorded
+  recorded="$(
+    # shellcheck source=/dev/null
+    source "$CLI"
+    # shellcheck disable=SC2317
+    run_update() {
+      printf '%s\n' "$@"
+    }
+    dispatch update --backup --dry-run
+  )"
+  assert_eq "update subcommand forwards arguments unchanged" $'--backup\n--dry-run' "$recorded"
+}
+
+test_sudo_reexec() {
+  local root sudo_bin sudo_log output status
+  root="$(mktemp -d)"
+  sudo_bin="${root}/sudo"
+  sudo_log="${root}/sudo-args"
+  cat > "$sudo_bin" <<EOF
+#!/bin/bash
+printf '%s\n' "\$@" > "${sudo_log}"
+exit 0
+EOF
+  chmod 755 "$sudo_bin"
+
+  set +e
+  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=1000 GUEST_PORTAL_CLI_SUDO_BIN="$sudo_bin" bash "$CLI" update --backup --dry-run 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    pass "non-root update exits through the sudo stand-in"
+  else
+    fail "non-root update exits through the sudo stand-in (status ${status})"
+  fi
+  assert_contains "sudo re-exec prints a message" "$output" "Guest Portal admin needs root. Re-running with sudo..."
+  local args
+  args="$(cat "$sudo_log")"
+  assert_eq "sudo receives the original arguments unchanged" "$(printf '%s\n' -- env GUEST_PORTAL_SUDO_REEXEC=1 "$CLI" update --backup --dry-run)" "$args"
+
+  rm -f "$sudo_log"
+  set +e
+  output="$(GUEST_PORTAL_CLI_TEST=1 GUEST_PORTAL_CLI_UID=1000 GUEST_PORTAL_SUDO_REEXEC=1 GUEST_PORTAL_CLI_SUDO_BIN="$sudo_bin" bash "$CLI" status 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "a second sudo hop is refused"
+  else
+    fail "a second sudo hop is refused (status ${status})"
+  fi
+  assert_contains "second hop reports that root is required" "$output" "must be run as root"
+  if [[ -f "$sudo_log" ]]; then
+    fail "second hop does not call sudo again"
+  else
+    pass "second hop does not call sudo again"
+  fi
+  rm -rf "$root"
+}
+
+test_install_dir_resolution() {
+  local settings app got
+  settings="$(mktemp)"
+  app="$(mktemp -d)"
+  printf 'GUEST_PORTAL_DIR=%s\n' "$app" > "$settings"
+  got="$(GUEST_PORTAL_SETTINGS="$settings" gp_configured_install_dir)"
+  assert_eq "settings file selects the install directory" "$app" "$got"
+
+  printf 'GUEST_PORTAL_DIR=/tmp/../etc\n' > "$settings"
+  got="$(GUEST_PORTAL_SETTINGS="$settings" GUEST_PORTAL_DEFAULT_DIR=/opt/guest-portal gp_configured_install_dir)"
+  assert_eq "path with .. falls back to the default" "/opt/guest-portal" "$got"
+
+  printf '%s\n' "GUEST_PORTAL_DIR=\$(printf hi)" > "$settings"
+  got="$(GUEST_PORTAL_SETTINGS="$settings" GUEST_PORTAL_DEFAULT_DIR=/opt/guest-portal gp_configured_install_dir)"
+  assert_eq "command substitution falls back to the default" "/opt/guest-portal" "$got"
+
+  printf 'GUEST_PORTAL_DIR=relative/path\n' > "$settings"
+  got="$(GUEST_PORTAL_SETTINGS="$settings" GUEST_PORTAL_DEFAULT_DIR=/opt/guest-portal gp_configured_install_dir)"
+  assert_eq "relative path falls back to the default" "/opt/guest-portal" "$got"
+
+  got="$(GUEST_PORTAL_SETTINGS="${settings}.missing" GUEST_PORTAL_DEFAULT_DIR=/opt/guest-portal gp_configured_install_dir)"
+  assert_eq "missing settings file falls back to the default" "/opt/guest-portal" "$got"
+
+  local dir file
+  dir="$(mktemp -d)"
+  gp_ensure_settings_local "$dir"
+  assert_eq "new settings file records the install directory" "GUEST_PORTAL_DIR=${dir}" "$(grep '^GUEST_PORTAL_DIR=' "${dir}/settings.local")"
+  assert_eq "new settings file enables the login message" "GUEST_PORTAL_MOTD=1" "$(grep '^GUEST_PORTAL_MOTD=' "${dir}/settings.local")"
+  file="$(cat "${dir}/settings.local")"
+  gp_ensure_settings_local "$dir"
+  assert_eq "writing settings again does not duplicate keys" "$file" "$(cat "${dir}/settings.local")"
+  printf 'GUEST_PORTAL_MOTD=0\n' > "${dir}/settings.local"
+  gp_ensure_settings_local "$dir"
+  assert_eq "opt-out is kept" "1" "$(grep -c '^GUEST_PORTAL_MOTD=0$' "${dir}/settings.local")"
+  assert_eq "opt-out is not overwritten with enabled" "0" "$(grep -c '^GUEST_PORTAL_MOTD=1$' "${dir}/settings.local" || true)"
+  assert_eq "missing directory key is filled in" "GUEST_PORTAL_DIR=${dir}" "$(grep '^GUEST_PORTAL_DIR=' "${dir}/settings.local")"
+  rm -rf "$app" "$dir"
+  rm -f "$settings"
+}
+
+test_refuses_foreign_command() {
+  local src dest foreign legacy
+  src="$(mktemp)"
+  dest="$(mktemp)"
+  printf '# guest-portal-managed-command\necho ours\n' > "$src"
+  printf 'not guest portal\n' > "$dest"
+  gp_install_managed_copy "$src" "$dest" 755 >/dev/null
+  assert_eq "a foreign file is not overwritten" "not guest portal" "$(cat "$dest")"
+
+  legacy="$(mktemp)"
+  printf '# Guest Portal in-container maintenance utility.\necho old\n' > "$legacy"
+  gp_install_managed_copy "$src" "$legacy" 755 >/dev/null
+  assert_contains "an older Guest Portal command can be refreshed" "$(cat "$legacy")" "guest-portal-managed-command"
+
+  foreign="$(mktemp -d)"
+  gp_install_managed_copy "$src" "${foreign}/updateguest" 755 >/dev/null
+  assert_contains "a new path is installed" "$(cat "${foreign}/updateguest")" "guest-portal-managed-command"
+  if [[ -e "${foreign}/update" ]]; then
+    fail "install does not create a bare update command"
+  else
+    pass "install does not create a bare update command"
+  fi
+  rm -rf "$src" "$dest" "$legacy" "$foreign"
+}
+
+test_no_bare_update_install() {
+  local hits
+  # Match a destination that is exactly "update", not "updateguest".
+  hits="$(grep -R -n -E '/usr/local/bin/update([^A-Za-z0-9_-]|$)' \
+    "${WORKSPACE}/setup.sh" \
+    "${WORKSPACE}/scripts/updateguest.sh" \
+    "${WORKSPACE}/scripts/setup-container.sh" \
+    "${WORKSPACE}/scripts/setup-prompts.sh" || true)"
+  if [[ -n "$hits" ]]; then
+    fail "a script installs a bare update command (${hits})"
+  else
+    pass "no script installs a bare update command"
+  fi
+  local path
+  for path in \
+    "${WORKSPACE}/scripts/updateguest.sh" \
+    "${WORKSPACE}/scripts/setup-container.sh" \
+    "${WORKSPACE}/scripts/setup-prompts.sh"
+  do
+    if grep -q 'git clean -fd -e uploads -e settings.local' "$path"; then
+      pass "$(basename "$path") keeps settings.local during git clean"
+    else
+      fail "$(basename "$path") keeps settings.local during git clean"
+    fi
+  done
+}
+
+test_motd_subcommands_exist() {
+  local help
+  help="$(bash "$CLI" help)"
+  assert_contains "help offers updateguest update" "$help" "updateguest update"
+  assert_contains "help offers updateguest status" "$help" "updateguest status"
+  assert_contains "help offers the help command" "$help" "help"
+  if grep -q 'update)' "$CLI" && grep -q 'status)' "$CLI" && grep -q -- '-h|--help|help)' "$CLI"; then
+    pass "dispatcher implements update, status, and help"
+  else
+    fail "dispatcher implements update, status, and help"
+  fi
+}
+
+prepare_motd_fixture() {
+  local root="$1"
+  local bin="${root}/bin"
+  local app="${root}/app"
+  mkdir -p "$bin" "$app" "${root}/cache"
+  cat > "${bin}/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' active
+EOF
+  cat > "${bin}/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+  printf '%s\n' "${FAKE_UID:-1}"
+  exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+  local tool
+  for tool in curl wget git ssh nc ping host dig; do
+    cat > "${bin}/${tool}" <<EOF
+#!/bin/sh
+printf '%s\n' "${tool} \$*" >> "${root}/net.log"
+exit 99
+EOF
+    chmod 755 "${bin}/${tool}"
+  done
+  chmod 755 "${bin}/systemctl" "${bin}/id"
+  cat > "${app}/package.json" <<'EOF'
+{
+  "name": "portal.example.com",
+  "version": "1.4.0",
+  "description": "https://portal.example.com:8443 s3cret-token 192.0.2.55"
+}
+EOF
+  cat > "${root}/settings.local" <<EOF
+GUEST_PORTAL_DIR=${app}
+GUEST_PORTAL_MOTD=1
+PUBLIC_HOST=portal.example.com
+BIND=192.0.2.55:8443
+TOKEN=s3cret-token
+ALSO=198.51.100.20
+DOC=203.0.113.10
+EOF
+  local epoch
+  epoch="$(($(date +%s) - 120))"
+  cat > "${root}/cache/update-check" <<EOF
+state=yes
+checked_epoch=${epoch}
+note=vpn.example.com
+EOF
+}
+
+motd_env() {
+  local root="$1"
+  GUEST_PORTAL_SETTINGS="${root}/settings.local" \
+    GUEST_PORTAL_UPDATE_CACHE="${root}/cache/update-check" \
+    GUEST_PORTAL_MOTD_SOURCED=1 \
+    PATH="${root}/bin:/usr/bin:/bin" \
+    bash -c 'source "$1"; guest_portal_motd' bash "$MOTD"
+}
+
+test_motd() {
+  local root output start end elapsed
+  root="$(mktemp -d)"
+  prepare_motd_fixture "$root"
+
+  start="$(date +%s%N)"
+  output="$(motd_env "$root")"
+  end="$(date +%s%N)"
+  elapsed="$(( (end - start) / 1000000 ))"
+
+  assert_contains "login note shows the version" "$output" "Guest Portal 1.4.0"
+  assert_contains "login note shows the service" "$output" "Service: active"
+  assert_contains "login note shows the cached update answer" "$output" "Update available: yes (checked 2m ago)"
+  assert_contains "login note lists updateguest update" "$output" "updateguest update"
+  assert_contains "login note lists updateguest status" "$output" "updateguest status"
+  assert_contains "login note lists updateguest help" "$output" "updateguest help"
+  assert_not_contains "login note hides example.com" "$output" "example.com"
+  assert_not_contains "login note hides 192.0.2.55" "$output" "192.0.2"
+  assert_not_contains "login note hides 198.51.100.20" "$output" "198.51.100"
+  assert_not_contains "login note hides 203.0.113.10" "$output" "203.0.113"
+  assert_not_contains "login note hides the token" "$output" "s3cret-token"
+  assert_not_contains "login note hides the port" "$output" "8443"
+  if [[ -f "${root}/net.log" ]]; then
+    fail "login note made a network call ($(cat "${root}/net.log"))"
+  else
+    pass "login note made no network call"
+  fi
+  if [[ "$elapsed" -lt 100 ]]; then
+    pass "login note finished in ${elapsed}ms"
+  else
+    fail "login note finished in ${elapsed}ms (limit 100ms)"
+  fi
+
+  local quiet
+  printf 'GUEST_PORTAL_DIR=%s\nGUEST_PORTAL_MOTD=0\n' "${root}/app" > "${root}/settings.local"
+  quiet="$(motd_env "$root")"
+  assert_eq "GUEST_PORTAL_MOTD=0 prints nothing" "" "$quiet"
+
+  quiet="$(GUEST_PORTAL_SETTINGS="${root}/settings.local" PATH="${root}/bin:/usr/bin:/bin" bash "$MOTD" 2>/dev/null || true)"
+  assert_eq "executing the motd script prints nothing" "" "$quiet"
+
+  # Interactive root prints. Interactive non-root and non-interactive root do not.
+  local shown hidden
+  printf 'GUEST_PORTAL_DIR=%s\nGUEST_PORTAL_MOTD=1\n' "${root}/app" > "${root}/opt-in"
+  shown="$(
+    FAKE_UID=0 \
+      GUEST_PORTAL_SETTINGS="${root}/opt-in" \
+      GUEST_PORTAL_UPDATE_CACHE="${root}/cache/update-check" \
+      GUEST_PORTAL_MOTD_SCRIPT="$MOTD" \
+      PATH="${root}/bin:/usr/bin:/bin" \
+      bash --noprofile --norc -ic ". '${PROFILE}'" 2>/dev/null || true
+  )"
+  assert_contains "interactive root shell shows the note" "$shown" "Guest Portal 1.4.0"
+
+  hidden="$(
+    FAKE_UID=1000 \
+      GUEST_PORTAL_SETTINGS="${root}/opt-in" \
+      GUEST_PORTAL_UPDATE_CACHE="${root}/cache/update-check" \
+      GUEST_PORTAL_MOTD_SCRIPT="$MOTD" \
+      PATH="${root}/bin:/usr/bin:/bin" \
+      bash --noprofile --norc -ic ". '${PROFILE}'" 2>/dev/null || true
+  )"
+  assert_not_contains "interactive non-root shell hides the note" "$hidden" "Guest Portal"
+
+  hidden="$(
+    FAKE_UID=0 \
+      GUEST_PORTAL_SETTINGS="${root}/opt-in" \
+      GUEST_PORTAL_UPDATE_CACHE="${root}/cache/update-check" \
+      GUEST_PORTAL_MOTD_SCRIPT="$MOTD" \
+      PATH="${root}/bin:/usr/bin:/bin" \
+      bash --noprofile --norc -c ". '${PROFILE}'" 2>/dev/null || true
+  )"
+  assert_not_contains "non-interactive root shell hides the note" "$hidden" "Guest Portal"
+  rm -rf "$root"
+}
+
+main() {
+  echo "Running admin command and login message tests"
+  echo ""
+  test_version_files_match
+  test_help_and_version_without_root
+  test_argument_passthrough
+  test_sudo_reexec
+  test_install_dir_resolution
+  test_refuses_foreign_command
+  test_no_bare_update_install
+  test_motd_subcommands_exist
+  test_motd
+  echo ""
+  echo "Results: ${PASSED} passed, ${FAILED} failed"
+  if [[ "$FAILED" -gt 0 ]]; then
+    exit 1
+  fi
+}
+
+main "$@"

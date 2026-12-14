@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](https://github.com/bon1wheel636/guest-portal/releases/tag/v1.3.1)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -148,6 +148,12 @@ ADMIN_USER=admin ADMIN_PASS='<password>' bash test-suite.sh
 
 This tests registration, token-authenticated uploads, admin authentication, session management, admin features, and more. Without `ADMIN_PASS`, admin mutation tests are skipped and unauthenticated admin rejection is still tested.
 
+The admin command and login message are covered without a running server:
+
+```bash
+bash scripts/test-admin-cli.sh
+```
+
 ---
 
 ## 🔑 Admin Password Setup
@@ -176,6 +182,50 @@ This interactive script prompts for admin credentials and creates the configurat
 
 ### Option 3: First-Run Web Setup
 If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form where you can create the admin account directly in the browser.
+
+## Admin commands
+
+Inside the container, `updateguest` is the admin command. It is installed at `/usr/local/bin/updateguest` and works from any directory. With no arguments, in a terminal, it opens the existing maintenance menu. Without root it prints a short message and re-runs the same arguments through sudo.
+
+```bash
+updateguest
+updateguest help
+updateguest --help
+updateguest --version
+updateguest status
+updateguest update -y
+updateguest update --dry-run
+updateguest update --no-restart
+updateguest admin clear -y
+updateguest repair -y
+updateguest restart -y
+updateguest uninstall -y
+```
+
+`update`, `status`, `admin`, `repair`, `restart`, `uninstall`, `version`, and `help` are the subcommands. Flags after a subcommand are passed through unchanged. `--dry-run`, `--no-restart`, and `-y` / `--yes` still mean what they meant before. Guest photos and `/etc/guest-portal` are not removed by an update. `uninstall` removes only the admin command and the login message.
+
+The install directory is `GUEST_PORTAL_DIR` in `settings.local` next to the checkout. That file is not committed. If the value is missing or not a safe absolute path, the command uses `/opt/guest-portal`. Copy `settings.local.example` when you want to start the file by hand. Install and update create it when it is missing and do not overwrite values already there.
+
+Install and update refresh `/usr/local/bin/updateguest`. They leave a same-named file alone when it is not a Guest Portal file. They do not install a command named `update`.
+
+## Login message
+
+An interactive root shell prints a short note:
+
+- the app version from `package.json`
+- `guest-portal` service state from a local `systemctl is-active` check
+- whether an update is available: `yes`, `no`, or `unknown`, plus how old that answer is
+- the `updateguest update`, `updateguest status`, and `updateguest help` commands
+
+Login does not contact the network. `updateguest status` and `updateguest update` refresh a cache file, and the note reads only that file. If the cache is missing, the note says `unknown`. The note does not print hostnames, addresses, ports, tokens, or secrets. If anything fails, it prints nothing.
+
+The note is installed at `/etc/update-motd.d/90-guest-portal` and `/etc/profile.d/guest-portal-motd.sh`. The profile snippet is what prints, and only for an interactive root shell. Install and update refresh both files. `updateguest uninstall` removes them.
+
+Hide it by setting this in `settings.local`:
+
+```bash
+GUEST_PORTAL_MOTD=0
+```
 
 ---
 

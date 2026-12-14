@@ -1,0 +1,15 @@
+# Copy to settings.local in the install directory. Do not commit settings.local.
+# Live values stay in that file. These lines are placeholders only.
+#
+#   cp settings.local.example /opt/guest-portal/settings.local
+#
+# GUEST_PORTAL_DIR is where the checkout lives. The admin command uses it
+# and falls back to /opt/guest-portal when the value is missing or unsafe.
+# GUEST_PORTAL_MOTD=0 hides the login message. Any other value shows it.
+
+GUEST_PORTAL_DIR=/opt/guest-portal
+GUEST_PORTAL_MOTD=1
+
+# Do not put hostnames, addresses, ports, tokens, or passwords in this file.
+# The login message does not print them, and the file is still on disk.
+# Example only: https://portal.example.com is not a setting this file reads.
