@@ -290,6 +290,90 @@ test_refuses_foreign_command() {
   rm -rf "$src" "$dest" "$legacy" "$foreign"
 }
 
+test_trusted_install_sources() {
+  local repo dest out status owner mode
+  repo="$(mktemp -d)"
+  dest="$(mktemp -d)"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email "updateguest-test@example.com"
+  git -C "$repo" config user.name "updateguest test"
+  mkdir -p "$repo/scripts/motd"
+  printf '%s\n' '#!/bin/bash' '# guest-portal-managed-command' 'echo trusted' > "$repo/scripts/updateguest.sh"
+  printf '%s\n' '#!/bin/sh' '# guest-portal-managed-command' 'echo motd' > "$repo/scripts/motd/guest-portal-motd"
+  git -C "$repo" add scripts/updateguest.sh scripts/motd/guest-portal-motd
+  git -C "$repo" commit -q -m 'trusted sources'
+
+  if gp_source_is_trusted "$repo/scripts/updateguest.sh"; then
+    pass "a clean git HEAD file is trusted"
+  else
+    fail "a clean git HEAD file is trusted"
+  fi
+  gp_install_root_copy "$repo/scripts/updateguest.sh" "${dest}/updateguest" 755
+  assert_contains "clean source is installed" "$(cat "${dest}/updateguest")" "guest-portal-managed-command"
+
+  printf '%s\n' 'echo replaced' >> "$repo/scripts/updateguest.sh"
+  if gp_source_is_trusted "$repo/scripts/updateguest.sh"; then
+    fail "a modified checkout file is not trusted"
+  else
+    pass "a modified checkout file is not trusted"
+  fi
+  set +e
+  out="$(gp_install_root_copy "$repo/scripts/updateguest.sh" "${dest}/rejected" 755 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "modified source is refused"
+  else
+    fail "modified source is refused"
+  fi
+  assert_contains "refusal says the source does not match git HEAD" "$out" "does not match git HEAD"
+  if [[ -e "${dest}/rejected" ]]; then
+    fail "refused install did not create the destination"
+  else
+    pass "refused install did not create the destination"
+  fi
+
+  local untracked
+  untracked="${repo}/scripts/motd/extra.sh"
+  printf '%s\n' '#!/bin/sh' 'echo extra' > "$untracked"
+  chmod 666 "$untracked"
+  if gp_source_is_trusted "$untracked"; then
+    fail "an untracked writable file is not trusted"
+  else
+    pass "an untracked writable file is not trusted"
+  fi
+
+  local target link
+  target="${dest}/real-motd"
+  printf '%s\n' 'original' > "$target"
+  link="${dest}/linked-motd"
+  ln -s "$target" "$link"
+  git -C "$repo" checkout -q -- scripts/motd/guest-portal-motd
+  set +e
+  out="$(gp_install_root_copy "$repo/scripts/motd/guest-portal-motd" "$link" 755 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "symlink destination is refused"
+  else
+    fail "symlink destination is refused"
+  fi
+  assert_eq "symlink destination target was not replaced" "original" "$(cat "$target")"
+
+  if sudo -n true >/dev/null 2>&1; then
+    local rooted
+    rooted="${dest}/rooted"
+    sudo -n bash -c 'source "$1"; gp_install_root_copy "$2" "$3" 755' bash "$CLI" "$repo/scripts/motd/guest-portal-motd" "$rooted"
+    owner="$(stat -c '%u:%g' "$rooted")"
+    mode="$(stat -c '%a' "$rooted")"
+    assert_eq "installed command is root-owned" "0:0" "$owner"
+    assert_eq "installed command mode is 0755" "755" "$mode"
+  else
+    fail "installed command is root-owned (sudo -n is not available)"
+  fi
+  rm -rf "$repo" "$dest"
+}
+
 test_no_bare_update_install() {
   local hits
   # Match a destination that is exactly "update", not "updateguest".
@@ -477,6 +561,7 @@ main() {
   test_install_dir_resolution
   test_settings_and_cache_are_not_followed
   test_refuses_foreign_command
+  test_trusted_install_sources
   test_no_bare_update_install
   test_motd_subcommands_exist
   test_motd

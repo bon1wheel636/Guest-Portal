@@ -242,11 +242,15 @@ gp_install_managed_copy() {
   local src="$1"
   local dest="$2"
   local mode="${3:-755}"
-  if [[ ! -f "$src" ]]; then
+  if [[ ! -f "$src" || -L "$src" ]]; then
     log "Skip ${dest}: source ${src} is missing."
     return 0
   fi
-  if [[ -e "$dest" || -L "$dest" ]]; then
+  if [[ -L "$dest" || -L "$(dirname "$dest")" ]]; then
+    log "Refusing to install ${dest}: the path or its parent is a symlink."
+    return 1
+  fi
+  if [[ -e "$dest" ]]; then
     if ! gp_path_is_ours "$dest"; then
       log "Leaving ${dest} unchanged because it is not a Guest Portal file."
       return 0
@@ -254,6 +258,67 @@ gp_install_managed_copy() {
   fi
   mkdir -p "$(dirname "$dest")"
   install -m "$mode" "$src" "$dest"
+}
+
+# Root-owned and not group- or other-writable.
+gp_file_is_root_locked() {
+  local path="$1"
+  local owner mode
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  owner="$(stat -c '%u' "$path" 2>/dev/null || echo 1)"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || echo 666)"
+  [[ "$owner" == "0" ]] || return 1
+  [[ $((8#$mode & 022)) -eq 0 ]]
+}
+
+# Accept a source the service user cannot have swapped in:
+# root-owned and locked, or a tracked file that matches git HEAD with no
+# untracked replacement.
+gp_source_is_trusted() {
+  local src="$1"
+  local repo rel porcelain
+  [[ -f "$src" && ! -L "$src" ]] || return 1
+  if gp_file_is_root_locked "$src"; then
+    return 0
+  fi
+  repo="$(git -C "$(dirname "$src")" rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "$repo" ]] || return 1
+  rel="${src#"${repo}/"}"
+  git -C "$repo" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || return 1
+  git -C "$repo" diff --quiet HEAD -- "$rel" || return 1
+  porcelain="$(git -C "$repo" status --porcelain -- "$rel" || true)"
+  [[ -z "$porcelain" ]]
+}
+
+# Install a trusted source as root:root. Refuses a symlink destination.
+gp_install_root_copy() {
+  local src="$1"
+  local dest="$2"
+  local mode="$3"
+  local parent
+  if [[ ! -f "$src" || -L "$src" ]]; then
+    log "Refusing to install ${dest}: source ${src} is missing."
+    return 1
+  fi
+  if ! gp_source_is_trusted "$src"; then
+    log "Refusing to install ${dest}: ${src} is not root-owned and does not match git HEAD."
+    return 1
+  fi
+  parent="$(dirname "$dest")"
+  if [[ -L "$dest" || -L "$parent" ]]; then
+    log "Refusing to install ${dest}: the path or its parent is a symlink."
+    return 1
+  fi
+  if [[ -e "$dest" ]] && ! gp_path_is_ours "$dest"; then
+    log "Leaving ${dest} unchanged because it is not a Guest Portal file."
+    return 0
+  fi
+  mkdir -p "$parent"
+  if gp_is_root; then
+    install -o root -g root -m "$mode" "$src" "$dest"
+  else
+    install -m "$mode" "$src" "$dest"
+  fi
 }
 
 gp_remove_managed_file() {
@@ -400,22 +465,22 @@ GUEST_PORTAL_MOTD=1"
 # Refuses to replace a same-named file that is not ours, and never installs
 # a command named "update".
 gp_install_admin_surfaces() {
-  local src_script motd_dir dir
+  local src_script motd_dir dir failed=0
   src_script="${BASH_SOURCE[0]}"
-  if [[ -f "${GP_SCRIPT_DIR}/updateguest.sh" ]]; then
+  if [[ -f "${GP_SCRIPT_DIR}/updateguest.sh" && ! -L "${GP_SCRIPT_DIR}/updateguest.sh" ]]; then
     src_script="${GP_SCRIPT_DIR}/updateguest.sh"
   fi
-  gp_install_managed_copy "$src_script" /usr/local/bin/updateguest 755
+  gp_install_root_copy "$src_script" /usr/local/bin/updateguest 755 || failed=1
   motd_dir="$(gp_motd_source_dir || true)"
   if [[ -n "$motd_dir" ]]; then
-    gp_install_managed_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755
-    gp_install_managed_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644
+    gp_install_root_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
+    gp_install_root_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
   else
     log "Login message files were not found; the admin command was still refreshed."
   fi
   dir="$(gp_configured_install_dir)"
-  gp_ensure_settings_local "$dir"
-  return 0
+  gp_ensure_settings_local "$dir" || failed=1
+  return "$failed"
 }
 
 gp_remove_admin_surfaces() {
