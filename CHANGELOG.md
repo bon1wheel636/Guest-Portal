@@ -134,7 +134,7 @@ All notable changes to this project will be documented here.
 
 ---
 
-## [1.3.2] - 2026-12-14
+## [1.3.2] - 2026-12-13
 
 ### Security
 - Bump direct `multer` from 2.4.0 to 2.5.0 (`^2.5.0`) and transitive `body-parser` from 1.20.8 to 1.20.9 with `npm audit fix` (no `--force`). `body-parser` 1.20.9 stays inside Express 4.22.3's `~1.20.5` range.
