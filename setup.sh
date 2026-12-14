@@ -123,6 +123,12 @@ var_unprivileged=1
 
 install_updateguest_command() {
   local target_ct="$1"
+  # Only the first install passes "first". That is the one time the checkout
+  # origin is recorded as the install source.
+  local admin_flag=""
+  if [[ "${2:-}" == "first" ]]; then
+    admin_flag="--record-source"
+  fi
   # --install-admin refreshes updateguest and the login message, and refuses
   # to overwrite a same-named file that is not ours. Older checkouts only
   # have the plain install.
@@ -130,7 +136,7 @@ install_updateguest_command() {
     script='${var_app_dir}/scripts/updateguest.sh'
     if [ -f \"\$script\" ] && grep -q -- '--install-admin' \"\$script\"; then
       git -c 'safe.directory=${var_app_dir}' -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C '${var_app_dir}' rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
-      bash \"\$script\" --install-admin
+      bash \"\$script\" --install-admin ${admin_flag}
     elif [ -f \"\$script\" ]; then
       install -m 755 \"\$script\" /usr/local/bin/updateguest
     fi
@@ -627,7 +633,7 @@ pct exec "$CT_ID" -- bash -c "
   mkdir -p '${var_app_dir}/uploads/backgrounds'
   chown -R '${var_app_user}:${var_app_group}' '${var_app_dir}' /etc/guest-portal
 " >/dev/null 2>&1
-install_updateguest_command "$CT_ID"
+install_updateguest_command "$CT_ID" first
 msg_ok "Installed Node.js dependencies"
 
 # ─── Guest Room Configuration ───────────────────────────────────────────────

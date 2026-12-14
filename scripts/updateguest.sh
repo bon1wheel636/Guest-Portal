@@ -268,9 +268,10 @@ gp_file_is_root_locked() {
   [[ $((8#$mode & 022)) -eq 0 ]]
 }
 
-# Every root git invocation uses this wrapper. It does not read system or
-# global git config, so url.*.insteadOf and pushInsteadOf cannot rewrite
-# the recorded source. Repo-local core.sshCommand, core.fsmonitor, and
+# Every root git invocation uses this wrapper. It runs under env -i with only
+# PATH, HOME, and LANG from the caller, so GIT_* and proxy variables are
+# dropped. It does not read system or global git config, so
+# url.*.insteadOf and pushInsteadOf cannot rewrite the recorded source. Repo-local core.sshCommand, core.fsmonitor, and
 # ext helpers are overridden for this one command. safe.directory is the
 # exact checkout path when a repo is given. Never safe.directory=*.
 gp_git_clean() {
@@ -279,14 +280,15 @@ gp_git_clean() {
     home="/var/lib/guest-portal/empty-home"
     install -d -o root -g root -m 0700 "$home" 2>/dev/null || true
   fi
-  timeout 30 env \
-    -u GIT_CONFIG_SYSTEM \
-    -u GIT_CONFIG_PARAMETERS \
+  timeout 30 env -i \
+    PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" \
+    HOME="$home" \
+    LANG="${LANG:-C}" \
     GIT_CONFIG_NOSYSTEM=1 \
     GIT_CONFIG_GLOBAL=/dev/null \
     GIT_CONFIG_COUNT=0 \
+    GIT_CEILING_DIRECTORIES=/ \
     GIT_TERMINAL_PROMPT=0 \
-    HOME="$home" \
     git \
     -c core.fsmonitor=false \
     -c core.sshCommand=ssh \
@@ -304,35 +306,13 @@ gp_git() {
   gp_git_clean -c "safe.directory=${repo}" -C "$repo" "$@"
 }
 
-# Accept a source the service user cannot have swapped in:
-# root-owned and locked, or a tracked file that matches git HEAD with no
-# untracked replacement.
-gp_repo_root_of() {
-  local dir="$1"
-  while [[ -n "$dir" && "$dir" != "/" ]]; do
-    if [[ -d "${dir}/.git" || -f "${dir}/.git" ]]; then
-      printf '%s' "$dir"
-      return 0
-    fi
-    dir="$(dirname "$dir")"
-  done
-  return 1
-}
-
+# Accept only a root-owned file that is not group- or other-writable. A
+# checkout file is never trusted, whatever git says about it: the service
+# user owns the checkout and its .git.
 gp_source_is_trusted() {
   local src="$1"
-  local repo rel porcelain
   [[ -f "$src" && ! -L "$src" ]] || return 1
-  if gp_file_is_root_locked "$src"; then
-    return 0
-  fi
-  repo="$(gp_repo_root_of "$(dirname "$src")" || true)"
-  [[ -n "$repo" ]] || return 1
-  rel="${src#"${repo}/"}"
-  gp_git "$repo" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || return 1
-  gp_git "$repo" diff --quiet HEAD -- "$rel" || return 1
-  porcelain="$(gp_git "$repo" status --porcelain -- "$rel" 2>/dev/null || true)"
-  [[ -z "$porcelain" ]]
+  gp_file_is_root_locked "$src"
 }
 
 # Install a trusted source as root:root. Refuses a symlink destination.
@@ -350,7 +330,7 @@ gp_install_root_copy() {
     return 0
   fi
   if ! gp_source_is_trusted "$src"; then
-    log "Refusing to install ${dest}: ${src} is not root-owned and does not match git HEAD."
+    log "Refusing to install ${dest}: ${src} is not a root-owned locked file."
     return 1
   fi
   parent="$(dirname "$dest")"
@@ -405,7 +385,9 @@ gp_path_or_parent_is_symlink() {
 }
 
 # Replace dest with stdin. The write stays in dest's directory (mktemp + mv -T)
-# so a symlink is not followed. Caller must already have rejected a symlink.
+# so a symlink is not followed. Mode and owner are set on the temp file before
+# the rename. The destination path is never chmod'ed or chown'ed, so a symlink
+# swapped in later is not followed.
 gp_write_file_nofollow() {
   local dest="$1"
   local mode="$2"
@@ -429,6 +411,10 @@ gp_write_file_nofollow() {
     return 1
   fi
   chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
+  if gp_is_root && ! chown -h root:root "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
   if gp_path_or_parent_is_symlink "$dest"; then
     rm -f "$tmp"
     log "Refusing to write ${dest}: the path or its parent is a symlink."
@@ -437,10 +423,6 @@ gp_write_file_nofollow() {
   if ! mv -T -f "$tmp" "$dest"; then
     rm -f "$tmp"
     return 1
-  fi
-  chmod "$mode" "$dest" || return 1
-  if gp_is_root; then
-    chown root:root "$dest"
   fi
   return 0
 }
@@ -470,27 +452,10 @@ gp_protect_settings_local() {
   return 0
 }
 
-gp_protect_source_conf() {
-  local file
-  file="$(gp_source_conf)"
-  if [[ ! -e "$file" && ! -L "$file" ]]; then
-    return 0
-  fi
-  if [[ -L "$file" || -L "$(dirname "$file")" ]]; then
-    warn "Leaving ${file} unchanged because it is a symlink."
-    return 0
-  fi
-  chmod 644 "$file" || return 1
-  if gp_is_root; then
-    chown root:root "$file"
-  fi
-  return 0
-}
-
+# source.conf lives in /var/lib/guest-portal and is never part of this chown.
 gp_chown_app_tree() {
   chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
   gp_protect_settings_local "${APP_PATH}"
-  gp_protect_source_conf
 }
 
 # Create settings.local when it is missing. Never overwrite a live value.
@@ -533,19 +498,34 @@ gp_source_mirror_dir() {
   printf '%s' /var/lib/guest-portal/source.git
 }
 
+gp_state_dir() {
+  printf '%s' /var/lib/guest-portal
+}
+
 gp_source_conf() {
+  printf '%s/source.conf' "$(gp_state_dir)"
+}
+
+gp_legacy_source_conf() {
   printf '%s' /etc/guest-portal/source.conf
 }
 
+# Accepts https://host[:port]/path, ssh://[git@]host[:port]/path, git@host:path,
+# and an absolute local path. A host never starts with '-', so it cannot be
+# read as an ssh option. https URLs carry no userinfo (no embedded token), and
+# ssh URLs allow no user other than the plain name git.
 gp_valid_source_url() {
   local url="$1"
+  local host='([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])'
+  local port='(:[0-9]{1,5})?'
+  local path='[^[:space:]]*'
   case "$url" in
-    ''|*$'\n'*|*' '*|*'safe.directory'*) return 1 ;;
+    ''|*$'\n'*|*' '*|*'safe.directory'*|*'*'*) return 1 ;;
+    /*) return 0 ;;
   esac
-  [[ "$url" != *'*'* ]] || return 1
-  case "$url" in
-    https://*|ssh://*|git@*|/*) return 0 ;;
-  esac
+  [[ "$url" =~ ^https://${host}${port}/${path}$ ]] && return 0
+  [[ "$url" =~ ^ssh://(git@)?${host}${port}/${path}$ ]] && return 0
+  [[ "$url" =~ ^git@${host}:[^-[:space:]]${path}$ ]] && return 0
   return 1
 }
 
@@ -574,6 +554,21 @@ gp_read_recorded_source() {
   printf '%s\n%s\n' "$url" "$branch"
 }
 
+# Create /var/lib/guest-portal as root:root 0755. Refuses a symlink.
+gp_ensure_state_dir() {
+  local dir
+  dir="$(gp_state_dir)"
+  if [[ -L "$dir" ]] || [[ -e "$dir" && ! -d "$dir" ]]; then
+    warn "Refusing to use ${dir}: it is a symlink or not a directory."
+    return 1
+  fi
+  if gp_is_root; then
+    install -d -o root -g root -m 0755 "$dir"
+  else
+    mkdir -p "$dir"
+  fi
+}
+
 gp_write_source_conf() {
   local url="$1"
   local branch="$2"
@@ -581,21 +576,55 @@ gp_write_source_conf() {
   gp_valid_source_url "$url" || { warn "Refusing source URL."; return 1; }
   gp_valid_branch "$branch" || { warn "Refusing source branch."; return 1; }
   file="$(gp_source_conf)"
-  if [[ -L /etc/guest-portal || -L "$file" ]]; then
+  if [[ -L "$(gp_state_dir)" || -L "$file" ]]; then
     warn "Refusing to write ${file}: the path or its parent is a symlink."
     return 1
   fi
-  mkdir -p /etc/guest-portal
+  gp_ensure_state_dir || return 1
   body="url=${url}
 branch=${branch}"
   printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
 }
 
-# Record the checkout origin only when source.conf does not exist yet.
-gp_record_source_if_missing() {
+# One-time root-side move of a 1.4.0 pre-release record out of
+# /etc/guest-portal, which the service user owns. The values are validated
+# again. The old file is removed once its values are recorded. It is never
+# read after that, and never read when the new record exists.
+gp_migrate_legacy_source_conf() {
+  local legacy url branch
+  gp_is_root || return 0
+  legacy="$(gp_legacy_source_conf)"
+  [[ -e "$(gp_source_conf)" || -L "$(gp_source_conf)" ]] && return 0
+  [[ -f "$legacy" && ! -L "$legacy" && ! -L "$(dirname "$legacy")" ]] || return 0
+  url="$(grep -E '^url=' "$legacy" | tail -n 1 || true)"
+  url="${url#url=}"
+  branch="$(grep -E '^branch=' "$legacy" | tail -n 1 || true)"
+  branch="${branch#branch=}"
+  if gp_write_source_conf "$url" "$branch"; then
+    rm -f "$legacy"
+    log "Moved the recorded source to $(gp_source_conf)."
+  else
+    warn "The old ${legacy} is invalid and was ignored. Run: updateguest set-source <url> <branch>"
+  fi
+  return 0
+}
+
+# True only before anything was installed: no record, no mirror, and no
+# Guest Portal admin command yet.
+gp_is_first_setup() {
+  [[ ! -e "$(gp_source_conf)" && ! -L "$(gp_source_conf)" ]] || return 1
+  [[ ! -e "$(gp_source_mirror_dir)" && ! -L "$(gp_source_mirror_dir)" ]] || return 1
+  [[ ! -e /usr/local/bin/updateguest && ! -L /usr/local/bin/updateguest ]]
+}
+
+# Record the checkout origin at first setup only. On an existing install a
+# missing record is never re-created from the checkout: the service user owns
+# the checkout, so its origin is not evidence of where root should install from.
+gp_record_source_first_setup() {
   local repo="$1"
   local url branch
-  if [[ -f "$(gp_source_conf)" && ! -L "$(gp_source_conf)" ]]; then
+  if ! gp_is_first_setup; then
+    warn "Not recording a source: this is not a first setup. Run: updateguest set-source <url> <branch>"
     return 0
   fi
   url="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
@@ -617,7 +646,7 @@ gp_checkout_matches_recorded_source() {
   fi
   checkout="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
   if [[ "$checkout" != "$recorded" ]]; then
-    warn "Refusing to update: the checkout origin does not match the recorded source in /etc/guest-portal/source.conf."
+    warn "Refusing to update: the checkout origin does not match the recorded source in /var/lib/guest-portal/source.conf."
     warn "Run: updateguest set-source <url> <branch>"
     return 1
   fi
@@ -660,14 +689,18 @@ gp_ensure_source_mirror() {
 }
 
 # ls-remote of a local path still checks safe.directory. Pass only that path.
+# It runs from / so no checkout config (insteadOf, http.proxy) can apply.
 gp_ls_remote_sha() {
   local url="$1"
   local branch="$2"
-  if [[ "$url" == /* ]]; then
-    gp_git_clean -c "safe.directory=${url}" ls-remote "$url" "refs/heads/${branch}"
-  else
-    gp_git_clean ls-remote "$url" "refs/heads/${branch}"
-  fi
+  (
+    cd / || exit 1
+    if [[ "$url" == /* ]]; then
+      gp_git_clean -c "safe.directory=${url}" ls-remote "$url" "refs/heads/${branch}"
+    else
+      gp_git_clean ls-remote "$url" "refs/heads/${branch}"
+    fi
+  )
 }
 
 # Stdout is only the SHA. Warnings go to stderr.
@@ -736,40 +769,28 @@ gp_install_verified_blob() {
 # The installed command is never the copy source. A same-file copy is skipped.
 # Failure is a warning for the caller, which must still restart the service.
 # Root installs blobs from one verified fetch of the recorded source, not
-# from the working tree or from the checkout's origin URL. Never installs
+# from the working tree, the checkout's .git, or the checkout's origin URL.
+# There is no checkout fallback. Never installs
 # a command named update.
 gp_install_admin_surfaces() {
-  local dir src_script motd_dir failed=0 sha
+  local dir failed=0 sha
   dir="${APP_PATH:-}"
   if [[ -z "$dir" ]]; then
     dir="$(gp_configured_install_dir)"
   fi
-  src_script="${dir}/scripts/updateguest.sh"
-  if gp_is_root && [[ -d "${dir}/.git" ]]; then
-    if ! sha="$(gp_fetch_verified_sha "$dir")"; then
-      failed=1
-    elif [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-      failed=1
-    else
-      gp_install_verified_blob "$sha" "scripts/updateguest.sh" /usr/local/bin/updateguest 755 || failed=1
-      gp_install_verified_blob "$sha" "scripts/motd/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
-      gp_install_verified_blob "$sha" "scripts/motd/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
-    fi
+  if ! gp_is_root; then
+    log "Refusing to install the admin command: it must run as root."
+    return 1
+  fi
+  if [[ ! -e "${dir}/.git" ]]; then
+    log "Warning: ${dir} is not a git checkout. Nothing was installed."
+    failed=1
+  elif ! sha="$(gp_fetch_verified_sha "$dir")" || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    failed=1
   else
-    if [[ ! -f "$src_script" || -L "$src_script" ]]; then
-      log "Warning: checkout script ${src_script} is missing."
-      failed=1
-    else
-      gp_install_root_copy "$src_script" /usr/local/bin/updateguest 755 || failed=1
-    fi
-    motd_dir="${dir}/scripts/motd"
-    if [[ -f "${motd_dir}/guest-portal-motd" && -f "${motd_dir}/guest-portal-profile.sh" ]]; then
-      gp_install_root_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
-      gp_install_root_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
-    else
-      log "Warning: login message files were not found in ${motd_dir}."
-      failed=1
-    fi
+    gp_install_verified_blob "$sha" "scripts/updateguest.sh" /usr/local/bin/updateguest 755 || failed=1
+    gp_install_verified_blob "$sha" "scripts/motd/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
+    gp_install_verified_blob "$sha" "scripts/motd/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
   fi
   gp_ensure_settings_local "$dir" || failed=1
   if [[ "$failed" -ne 0 ]]; then
@@ -801,7 +822,7 @@ gp_refresh_update_cache() {
   state="unknown"
   local_sha=""
   remote_sha=""
-  if [[ -d "${dir}/.git" ]]; then
+  if [[ -e "${dir}/.git" ]]; then
     local_sha="$(gp_git "$dir" rev-parse HEAD 2>/dev/null || true)"
     if recorded_url="$(gp_read_recorded_source | head -n 1)"; then
       recorded_branch="$(gp_read_recorded_source | tail -n 1)"
@@ -1004,15 +1025,15 @@ run_step() {
 resolve_app_dir() {
   local configured
   configured="$(gp_configured_install_dir)"
-  if [[ -d "${configured}/.git" ]]; then
+  if [[ -e "${configured}/.git" ]]; then
     printf '%s' "$configured"
     return 0
   fi
-  if [[ "$configured" != "$APP_DIR" && -d "${APP_DIR}/.git" ]]; then
+  if [[ "$configured" != "$APP_DIR" && -e "${APP_DIR}/.git" ]]; then
     printf '%s' "$APP_DIR"
     return 0
   fi
-  if [[ -d "${LEGACY_DIR}/.git" ]]; then
+  if [[ -e "${LEGACY_DIR}/.git" ]]; then
     printf '%s' "$LEGACY_DIR"
     return 0
   fi
@@ -1024,6 +1045,7 @@ require_root() {
     log "Error: updateguest must be run as root inside the Guest Portal container."
     exit 1
   fi
+  gp_migrate_legacy_source_conf
 }
 
 require_app() {
@@ -1238,6 +1260,9 @@ run_update() {
   log "Application path: ${APP_PATH}"
   log ""
 
+  if [[ "$skip_code_update" -ne 0 ]]; then
+    log "Update refused: the code was not changed."
+  fi
   if [[ "$skip_code_update" -eq 0 ]]; then
   run_step "Fixing ownership..." gp_chown_app_tree
   ensure_git_safe_directory "${APP_PATH}"
@@ -1265,6 +1290,10 @@ run_update() {
 
   if [[ "$DRY_RUN" == "true" ]]; then
     log ""
+    if [[ "$skip_code_update" -ne 0 ]]; then
+      log "Dry run: this update would be refused."
+      return 1
+    fi
     log "Dry run complete. No changes were made."
     return 0
   fi
@@ -1272,6 +1301,15 @@ run_update() {
   gp_refresh_update_cache || true
 
   log ""
+  if [[ "$skip_code_update" -ne 0 ]]; then
+    log "Update refused. Fix the recorded source, then run updateguest update again."
+    if systemctl is-active --quiet "${SERVICE_NAME}"; then
+      log "Service status: active"
+    else
+      log "Warning: ${SERVICE_NAME} is not active. Check: systemctl status ${SERVICE_NAME}"
+    fi
+    return 1
+  fi
   log "Update complete."
   if systemctl is-active --quiet "${SERVICE_NAME}"; then
     log "Service status: active"
@@ -1423,8 +1461,9 @@ run_set_source() {
   local branch="${2:-}"
   if [[ -z "$url" || -z "$branch" || "$url" == "-h" || "$url" == "--help" ]]; then
     log "Usage: updateguest set-source <url> <branch>"
-    log "Records the git URL and branch in /etc/guest-portal/source.conf."
+    log "Records the git URL and branch in /var/lib/guest-portal/source.conf (root-owned)."
     log "Root installs use only that file. The checkout origin must match it."
+    log "https URLs carry no user or token. A host cannot start with '-'."
     return 0
   fi
   require_root
@@ -1552,10 +1591,15 @@ gp_cli_main() {
   # Help and version work without root. Every other invocation re-execs
   # through sudo first, with the original arguments unchanged.
   if [[ "${1:-}" == "--install-admin" ]]; then
+    local record_source=false
+    if [[ "${2:-}" == "--record-source" ]]; then
+      record_source=true
+    fi
     gp_reexec_as_root "$@"
     require_root
-    if [[ -d "$(gp_configured_install_dir)/.git" ]]; then
-      gp_record_source_if_missing "$(gp_configured_install_dir)" || true
+    require_app
+    if [[ "$record_source" == "true" ]]; then
+      gp_record_source_first_setup "$APP_PATH" || true
     fi
     gp_install_admin_surfaces
     return 0

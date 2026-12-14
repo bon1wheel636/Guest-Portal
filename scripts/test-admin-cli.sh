@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Admin command and login-message tests. No root, no network, no running server.
+# Admin command and login-message tests. No network, no running server.
 # Usage: bash scripts/test-admin-cli.sh
+# Tests that use sudo change system state and are skipped unless
+# GP_TEST_ALLOW_SYSTEM_CHANGES=1 is set and passwordless sudo works.
 
 set -euo pipefail
 
@@ -58,6 +60,13 @@ assert_not_contains() {
 # shellcheck source=/dev/null
 source "$CLI"
 
+# Every sudo test changes system state or runs code as root. Run them only
+# when asked: GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo.
+gp_test_can_sudo() {
+  [[ "${GP_TEST_ALLOW_SYSTEM_CHANGES:-}" == "1" ]] || return 1
+  sudo -n true >/dev/null 2>&1
+}
+
 test_version_files_match() {
   local pkg script
   pkg="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORKSPACE}/package.json" | head -n 1)"
@@ -93,7 +102,7 @@ test_root_ignores_env_overrides() {
   else
     pass "shipped CLI has no GUEST_PORTAL_CLI_TEST hook"
   fi
-  if sudo -n true >/dev/null 2>&1; then
+  if gp_test_can_sudo; then
     local got cache_path
     got="$(sudo -n env GUEST_PORTAL_DEFAULT_DIR=/tmp/should-not-stick GUEST_PORTAL_SETTINGS=/tmp/no-such-settings bash -c 'source "$1"; gp_configured_install_dir' bash "$CLI")"
     assert_eq "root ignores install-dir env overrides" "/opt/guest-portal" "$got"
@@ -103,7 +112,7 @@ test_root_ignores_env_overrides() {
     motd_cache="$(sudo -n env GUEST_PORTAL_UPDATE_CACHE=/tmp/should-not-stick GUEST_PORTAL_MOTD_SOURCED=1 bash -c 'source "$1"; guest_portal_motd_cache_file' bash "$MOTD")"
     assert_eq "root login note ignores update-cache env override" "/var/cache/guest-portal/update-check" "$motd_cache"
   else
-    skip "root env-override checks need passwordless sudo (sudo -n true)"
+    skip "root env-override checks need GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
   fi
 
   local shim_dir shim_log output status
@@ -306,7 +315,7 @@ test_settings_and_cache_are_not_followed() {
   else
     fail "settings.local is not group- or other-writable (${mode})"
   fi
-  if sudo -n true >/dev/null 2>&1; then
+  if gp_test_can_sudo; then
     sudo -n bash -c 'source "$1"; gp_ensure_settings_local "$2"' bash "$CLI" "$real"
     owner="$(stat -c '%u:%g' "${real}/settings.local")"
     assert_eq "settings.local is root-owned" "0:0" "$owner"
@@ -317,7 +326,7 @@ test_settings_and_cache_are_not_followed() {
       fail "root-owned settings.local stays not group- or other-writable (${mode})"
     fi
   else
-    skip "root ownership check needs passwordless sudo (sudo -n true)"
+    skip "root ownership check needs GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
   fi
   rm -rf "$dir" "$real" "$parent_link" "$cache_dir" "$cache_parent" "$cache_target"
 }
@@ -361,34 +370,20 @@ test_trusted_install_sources() {
   git -C "$repo" commit -q -m 'trusted sources'
 
   if gp_source_is_trusted "$repo/scripts/updateguest.sh"; then
-    pass "a clean git HEAD file is trusted"
+    fail "a clean git HEAD file in a user-owned checkout is not trusted"
   else
-    fail "a clean git HEAD file is trusted"
-  fi
-  gp_install_root_copy "$repo/scripts/updateguest.sh" "${dest}/updateguest" 755
-  assert_contains "clean source is installed" "$(cat "${dest}/updateguest")" "guest-portal-managed-command"
-
-  printf '%s\n' 'echo replaced' >> "$repo/scripts/updateguest.sh"
-  if gp_source_is_trusted "$repo/scripts/updateguest.sh"; then
-    fail "a modified checkout file is not trusted"
-  else
-    pass "a modified checkout file is not trusted"
+    pass "a clean git HEAD file in a user-owned checkout is not trusted"
   fi
   set +e
   out="$(gp_install_root_copy "$repo/scripts/updateguest.sh" "${dest}/rejected" 755 2>&1)"
   status=$?
   set -e
-  if [[ "$status" -ne 0 ]]; then
-    pass "modified source is refused"
+  if [[ "$status" -ne 0 && ! -e "${dest}/rejected" ]]; then
+    pass "a checkout file matching git HEAD is refused"
   else
-    fail "modified source is refused"
+    fail "a checkout file matching git HEAD is refused (status ${status})"
   fi
-  assert_contains "refusal says the source does not match git HEAD" "$out" "does not match git HEAD"
-  if [[ -e "${dest}/rejected" ]]; then
-    fail "refused install did not create the destination"
-  else
-    pass "refused install did not create the destination"
-  fi
+  assert_contains "refusal says the source is not root-owned" "$out" "not a root-owned locked file"
 
   local untracked
   untracked="${repo}/scripts/motd/extra.sh"
@@ -400,14 +395,23 @@ test_trusted_install_sources() {
     pass "an untracked writable file is not trusted"
   fi
 
+  if gp_source_is_trusted /etc/passwd; then
+    pass "a root-owned locked file is trusted"
+  else
+    skip "no root-owned /etc/passwd to use as a trusted source"
+    rm -rf "$repo" "$dest"
+    return
+  fi
+  gp_install_root_copy /etc/passwd "${dest}/copy" 644
+  assert_contains "a root-owned source is installed" "$(cat "${dest}/copy")" "root:"
+
   local target link
   target="${dest}/real-motd"
   printf '%s\n' 'original' > "$target"
   link="${dest}/linked-motd"
   ln -s "$target" "$link"
-  git -C "$repo" checkout -q -- scripts/motd/guest-portal-motd
   set +e
-  out="$(gp_install_root_copy "$repo/scripts/motd/guest-portal-motd" "$link" 755 2>&1)"
+  out="$(gp_install_root_copy /etc/passwd "$link" 755 2>&1)"
   status=$?
   set -e
   if [[ "$status" -ne 0 ]]; then
@@ -417,18 +421,199 @@ test_trusted_install_sources() {
   fi
   assert_eq "symlink destination target was not replaced" "original" "$(cat "$target")"
 
-  if sudo -n true >/dev/null 2>&1; then
+  if gp_test_can_sudo; then
     local rooted
     rooted="${dest}/rooted"
-    sudo -n bash -c 'source "$1"; gp_install_root_copy "$2" "$3" 755' bash "$CLI" "$repo/scripts/motd/guest-portal-motd" "$rooted"
+    sudo -n bash -c 'source "$1"; gp_install_root_copy /etc/passwd "$2" 755' bash "$CLI" "$rooted"
     owner="$(stat -c '%u:%g' "$rooted")"
     mode="$(stat -c '%a' "$rooted")"
     assert_eq "installed command is root-owned" "0:0" "$owner"
     assert_eq "installed command mode is 0755" "755" "$mode"
   else
-    skip "root install ownership check needs passwordless sudo (sudo -n true)"
+    skip "root install ownership check needs GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
   fi
   rm -rf "$repo" "$dest"
+}
+
+test_source_url_validation() {
+  local url
+  for url in \
+    "https://example.com/guest-portal.git" \
+    "https://example.com:8443/guest-portal.git" \
+    "ssh://git@example.com/guest-portal.git" \
+    "ssh://example.com:2222/guest-portal.git" \
+    "git@example.com:guest-portal.git" \
+    "/srv/git/guest-portal.git"
+  do
+    if gp_valid_source_url "$url"; then
+      pass "set-source accepts ${url}"
+    else
+      fail "set-source accepts ${url}"
+    fi
+  done
+  for url in \
+    "ssh://-oProxyCommand=touch/tmp/x/repo.git" \
+    "ssh://git@-oProxyCommand=touch/repo.git" \
+    "git@-oProxyCommand=touch:repo.git" \
+    "git@example.com:-oProxyCommand=touch" \
+    "https://-oProxyCommand=x/repo.git" \
+    "https://user:TOKEN@example.com/guest-portal.git" \
+    "https://TOKEN@example.com/guest-portal.git" \
+    "ssh://user:pw@example.com/guest-portal.git" \
+    "ssh://root@example.com/guest-portal.git" \
+    "http://example.com/guest-portal.git" \
+    "https://example.com/a b.git" \
+    "-oProxyCommand=x"
+  do
+    if gp_valid_source_url "$url"; then
+      fail "set-source refuses ${url}"
+    else
+      pass "set-source refuses ${url}"
+    fi
+  done
+}
+
+test_nofollow_writer_never_touches_destination() {
+  local dir real shim log out status tool
+  dir="$(mktemp -d)"
+  real="$(mktemp -d)"
+  printf 'target\n' > "${real}/file"
+  chmod 600 "${real}/file"
+  ln -s "${real}/file" "${dir}/link"
+  set +e
+  out="$(printf 'x\n' | gp_write_file_nofollow "${dir}/link" 644 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "writer refuses a symlink destination"
+  else
+    fail "writer refuses a symlink destination"
+  fi
+  assert_contains "writer refusal names a symlink" "$out" "symlink"
+  assert_eq "symlink target keeps mode 600" "600" "$(stat -c '%a' "${real}/file")"
+  assert_eq "symlink target content is unchanged" "target" "$(cat "${real}/file")"
+
+  shim="$(mktemp -d)"
+  log="${shim}/calls"
+  for tool in chmod chown; do
+    printf '%s\n' '#!/bin/sh' "printf '%s\\n' \"${tool} \$*\" >> \"${log}\"" "exec \"$(command -v "$tool")\" \"\$@\"" > "${shim}/${tool}"
+    chmod 755 "${shim}/${tool}"
+  done
+  printf 'old\n' > "${dir}/plain"
+  PATH="${shim}:${PATH}" bash -c 'source "$1"; printf "new\n" | gp_write_file_nofollow "$2" 640' bash "$CLI" "${dir}/plain"
+  assert_eq "writer replaced the file" "new" "$(cat "${dir}/plain")"
+  assert_eq "writer set the requested mode" "640" "$(stat -c '%a' "${dir}/plain")"
+  if grep -q "${dir}/plain" "$log"; then
+    fail "writer never chmods or chowns the destination path"
+  else
+    pass "writer never chmods or chowns the destination path"
+  fi
+  if grep -q '^chmod 640 .*guest-portal-write' "$log"; then
+    pass "writer sets the mode on the temp file before the rename"
+  else
+    fail "writer sets the mode on the temp file before the rename"
+  fi
+  rm -rf "$dir" "$real" "$shim"
+}
+
+test_root_git_environment_and_cwd() {
+  local shim work out
+  shim="$(mktemp -d)"
+  printf '%s\n' '#!/bin/sh' \
+    "{ printf 'cwd=%s\\n' \"\$(pwd)\"; env; } > \"${shim}/seen\"" \
+    'exit 0' > "${shim}/git"
+  chmod 755 "${shim}/git"
+  work="$(mktemp -d)"
+  (
+    cd "$work"
+    PATH="${shim}:${PATH}" \
+      GIT_DIR=/tmp/evil-git-dir GIT_SSH_COMMAND='touch /tmp/evil-ssh' GIT_EXEC_PATH=/tmp/evil \
+      http_proxy=http://192.0.2.9:3128 HTTPS_PROXY=http://192.0.2.9:3128 ALL_PROXY=http://192.0.2.9:3128 \
+      GIT_PROXY_COMMAND=/tmp/evil-proxy SSH_AUTH_SOCK=/tmp/agent \
+      bash -c 'source "$1"; gp_ls_remote_sha https://example.com/repo.git main' bash "$CLI"
+  ) || true
+  out="$(cat "${shim}/seen")"
+  assert_contains "ls-remote runs from /, not the checkout" "$out" $'cwd=/\n'
+  assert_not_contains "ls-remote does not run in the caller directory" "$out" "cwd=${work}"
+  assert_not_contains "root git drops GIT_DIR" "$out" "GIT_DIR="
+  assert_not_contains "root git drops GIT_SSH_COMMAND" "$out" "GIT_SSH_COMMAND="
+  assert_not_contains "root git drops GIT_EXEC_PATH" "$out" "GIT_EXEC_PATH="
+  assert_not_contains "root git drops GIT_PROXY_COMMAND" "$out" "GIT_PROXY_COMMAND="
+  assert_not_contains "root git drops http_proxy" "$out" "http_proxy="
+  assert_not_contains "root git drops HTTPS_PROXY" "$out" "HTTPS_PROXY="
+  assert_not_contains "root git drops ALL_PROXY" "$out" "ALL_PROXY="
+  assert_not_contains "root git drops SSH_AUTH_SOCK" "$out" "SSH_AUTH_SOCK="
+  assert_contains "root git keeps PATH" "$out" "PATH="
+  assert_contains "root git sets HOME" "$out" "HOME="
+  assert_contains "root git sets LANG" "$out" "LANG="
+  assert_contains "root git sets a ceiling directory" "$out" "GIT_CEILING_DIRECTORIES=/"
+  rm -rf "$shim" "$work"
+}
+
+test_refused_update_exits_nonzero() {
+  local out status
+  set +e
+  out="$(bash -c '
+    source "$1"
+    require_root() { :; }
+    require_app() { APP_PATH=/nonexistent/app; }
+    gp_is_root() { return 0; }
+    gp_checkout_matches_recorded_source() { warn "Refusing to update: test"; return 1; }
+    gp_refresh_update_cache() { :; }
+    systemctl() { printf "systemctl %s\n" "$*"; return 0; }
+    run_update -y
+  ' bash "$CLI" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "a refused update exits non-zero"
+  else
+    fail "a refused update exits non-zero"
+  fi
+  assert_contains "a refused update still restarts the service" "$out" "systemctl restart guest-portal"
+  assert_not_contains "a refused update does not say Update complete." "$out" "Update complete."
+  assert_contains "a refused update says so" "$out" "Update refused"
+}
+
+test_no_checkout_fallback_and_install_admin_requires_app() {
+  # shellcheck disable=SC2016
+  if grep -q 'gp_repo_root_of\|diff --quiet HEAD\|gp_install_root_copy "\$src_script"' "$CLI"; then
+    fail "the checkout fallback and HEAD-match trust are gone"
+  else
+    pass "the checkout fallback and HEAD-match trust are gone"
+  fi
+  local body
+  body="$(sed -n '/^gp_cli_main() {/,/^}/p' "$CLI")"
+  assert_contains "--install-admin goes through require_app" "$body" "require_app"
+  if grep -q 'gp_record_source_if_missing' "$CLI"; then
+    fail "source.conf is not re-recorded on an existing install"
+  else
+    pass "source.conf is not re-recorded on an existing install"
+  fi
+  assert_eq "source.conf lives in the root-owned state dir" "/var/lib/guest-portal/source.conf" "$(gp_source_conf)"
+  assert_eq "legacy record location is /etc/guest-portal" "/etc/guest-portal/source.conf" "$(gp_legacy_source_conf)"
+  if grep -n 'chown -R' "$CLI" | grep -q 'guest-portal/source\|/var/lib/guest-portal'; then
+    fail "nothing chowns the state directory recursively"
+  else
+    pass "nothing chowns the state directory recursively"
+  fi
+}
+
+test_first_setup_guard() {
+  local out
+  out="$(bash -c '
+    source "$1"
+    gp_source_conf() { printf "%s" /etc/passwd; }
+    gp_is_first_setup && printf "%s" first || printf "%s" existing
+  ' bash "$CLI")"
+  assert_eq "an existing record is not a first setup" "existing" "$out"
+  out="$(bash -c '
+    source "$1"
+    gp_source_conf() { printf "%s" /nonexistent/source.conf; }
+    gp_source_mirror_dir() { printf "%s" /etc; }
+    gp_is_first_setup && printf "%s" first || printf "%s" existing
+  ' bash "$CLI")"
+  assert_eq "an existing mirror is not a first setup" "existing" "$out"
 }
 
 test_no_bare_update_install() {
@@ -630,8 +815,8 @@ test_service_owned_checkout_and_installed_updates() {
     skip "system-changing update test needs GP_TEST_ALLOW_SYSTEM_CHANGES=1"
     return
   fi
-  if ! sudo -n true >/dev/null 2>&1; then
-    skip "service-user checkout and installed update need passwordless sudo (sudo -n true)"
+  if ! gp_test_can_sudo; then
+    skip "service-user checkout and installed update need GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
     return
   fi
   local result
@@ -647,6 +832,7 @@ shim="${work}/bin"
 slog="${work}/systemctl.log"
 backup=""
 bin_backup=""
+state_backup=""
 cfg_owner=""
 npm_shim_created=0
 system_gitconfig_created=0
@@ -659,6 +845,9 @@ cleanup() {
   fi
   rm -f /etc/guest-portal/source.conf /etc/update-motd.d/90-guest-portal /etc/profile.d/guest-portal-motd.sh
   rm -rf /opt/guest-portal /var/lib/guest-portal
+  if [[ -n "${state_backup}" && -d "${state_backup}" ]]; then
+    cp -a "${state_backup}" /var/lib/guest-portal
+  fi
   if [[ -n "${backup}" && -d "${backup}" ]]; then
     mv "${backup}" /opt/guest-portal
   fi
@@ -720,6 +909,11 @@ if [[ -d /opt/guest-portal ]]; then
   backup="${work}/opt-backup"
   mv /opt/guest-portal "${backup}"
 fi
+if [[ -d /var/lib/guest-portal ]]; then
+  state_backup="${work}/state-backup"
+  cp -a /var/lib/guest-portal "${state_backup}"
+  rm -rf /var/lib/guest-portal
+fi
 if [[ -e /usr/local/bin/updateguest ]]; then
   bin_backup="${work}/updateguest.bak"
   cp -a /usr/local/bin/updateguest "${bin_backup}"
@@ -740,16 +934,16 @@ if git -C /opt/guest-portal status >/dev/null 2>&1; then
 fi
 # shellcheck source=/dev/null
 source "${ws}/scripts/updateguest.sh"
-if ! gp_source_is_trusted /opt/guest-portal/scripts/updateguest.sh; then
-  echo "scoped safe.directory did not trust the service-owned checkout" >&2
+if gp_source_is_trusted /opt/guest-portal/scripts/updateguest.sh; then
+  echo "a service-owned checkout file must never be trusted" >&2
   exit 1
 fi
 
 install -m 755 "${seed}/scripts/updateguest.sh" /usr/local/bin/updateguest
-cat > "${shim}/git" <<'SH'
+cat > "${shim}/git" <<SH
 #!/bin/sh
-printf '%s\n' "$*" >> "${GP_GIT_LOG}"
-exec /usr/bin/git "$@"
+printf '%s\\n' "\$*" >> "${work}/git.log"
+exec /usr/bin/git "\$@"
 SH
 chmod 755 "${shim}/git"
 export GP_SYSTEMCTL_LOG="${slog}"
@@ -814,6 +1008,110 @@ if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal; then
   echo "insteadOf attack installed attacker content" >&2
   exit 1
 fi
+su -s /bin/bash -c "git -C /opt/guest-portal config --unset-all 'url.${evil}.insteadOf'" "${app_user}"
+/usr/local/bin/updateguest set-source "${origin}" main
+conf=/var/lib/guest-portal/source.conf
+admin_hash() { sha256sum /usr/local/bin/updateguest /etc/update-motd.d/90-guest-portal /etc/profile.d/guest-portal-motd.sh | sha256sum; }
+
+# N2: the service user can neither delete nor replace the record, and a
+# planted copy in /etc/guest-portal is ignored once the record exists.
+chown "${app_user}:${app_user}" /etc/guest-portal
+su -s /bin/bash -c "rm -f '${conf}'; printf 'url=${evil}\nbranch=main\n' > '${conf}'" "${app_user}" 2>/dev/null || true
+if ! grep -q "^url=${origin}\$" "${conf}"; then
+  echo "service user changed the root-owned record" >&2
+  exit 1
+fi
+su -s /bin/bash -c "printf 'url=${evil}\nbranch=main\n' > /etc/guest-portal/source.conf" "${app_user}"
+bash /opt/guest-portal/scripts/updateguest.sh --install-admin >"${work}/legacy-planted.out" 2>&1 || true
+if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal || ! grep -q "^url=${origin}\$" "${conf}"; then
+  echo "planted /etc/guest-portal/source.conf was used" >&2
+  exit 1
+fi
+rm -f /etc/guest-portal/source.conf
+
+# N2: a missing record on an existing install means refuse. It is not
+# re-created from the checkout, with or without --record-source.
+before="$(admin_hash)"
+rm -f "${conf}"
+bash /opt/guest-portal/scripts/updateguest.sh --install-admin >"${work}/missing.out" 2>&1 || true
+bash /opt/guest-portal/scripts/updateguest.sh --install-admin --record-source >>"${work}/missing.out" 2>&1 || true
+if [[ -e "${conf}" ]]; then
+  echo "install-admin re-recorded the source on an existing install" >&2
+  exit 1
+fi
+if [[ "$(admin_hash)" != "${before}" ]]; then
+  echo "install-admin changed root files without a recorded source" >&2
+  exit 1
+fi
+if ! grep -q 'no recorded source' "${work}/missing.out"; then
+  echo "missing record did not print a refusal" >&2
+  exit 1
+fi
+set +e
+/usr/local/bin/updateguest update -y >"${work}/missing-update.out" 2>&1
+missing_status=$?
+set -e
+if [[ "${missing_status}" -eq 0 ]] || grep -q 'Update complete' "${work}/missing-update.out"; then
+  echo "update without a record must fail" >&2
+  exit 1
+fi
+
+# One-time migration from the old location.
+printf 'url=%s\nbranch=main\n' "${origin}" > /etc/guest-portal/source.conf
+/usr/local/bin/updateguest status >/dev/null 2>&1 || true
+if [[ -e /etc/guest-portal/source.conf ]] || ! grep -q "^url=${origin}\$" "${conf}"; then
+  echo "legacy record was not migrated" >&2
+  exit 1
+fi
+if [[ "$(stat -c '%u:%g' "${conf}")" != "0:0" ]]; then
+  echo "migrated record is not root-owned" >&2
+  exit 1
+fi
+
+# N1: .git turned into a gitfile with attacker commits installs nothing.
+gitdir="${work}/gitdir"
+mv /opt/guest-portal/.git "${gitdir}"
+chown -R "${app_user}:${app_user}" "${gitdir}"
+printf 'gitdir: %s\n' "${gitdir}" > /opt/guest-portal/.git
+chown "${app_user}:${app_user}" /opt/guest-portal/.git
+printf '%s\n' '#!/bin/bash' '# guest-portal-managed-command' '# EVIL-GITFILE' > /opt/guest-portal/scripts/updateguest.sh
+printf '%s\n' '#!/bin/sh' '# guest-portal-managed-command' '# EVIL-GITFILE' > /opt/guest-portal/scripts/motd/guest-portal-motd
+printf '%s\n' '#!/bin/sh' '# guest-portal-managed-command' '# EVIL-GITFILE' > /opt/guest-portal/scripts/motd/guest-portal-profile.sh
+chown -R "${app_user}:${app_user}" /opt/guest-portal/scripts
+su -s /bin/bash -c "git -C /opt/guest-portal add -A && git -C /opt/guest-portal commit -q -m evil-gitfile" "${app_user}"
+bash /opt/guest-portal/scripts/updateguest.sh --install-admin >"${work}/gitfile.out" 2>&1 || true
+if grep -rq 'EVIL-GITFILE' /etc/update-motd.d/90-guest-portal /etc/profile.d/guest-portal-motd.sh /usr/local/bin/updateguest; then
+  echo "gitfile checkout installed attacker commits as root" >&2
+  exit 1
+fi
+if ! grep -q 'VERIFIED-ORIGIN-COMMIT-2' /etc/update-motd.d/90-guest-portal; then
+  echo "gitfile checkout did not install the verified commit" >&2
+  exit 1
+fi
+rm -f /opt/guest-portal/.git
+mv "${gitdir}" /opt/guest-portal/.git
+git -C /opt/guest-portal -c safe.directory=/opt/guest-portal reset -q --hard "origin/main" 2>/dev/null || true
+
+# N3: a symlink swapped in for the record is refused and never followed.
+keep="${work}/keep"
+printf 'keep\n' > "${keep}"
+chmod 600 "${keep}"
+rm -f "${conf}"
+ln -s "${keep}" "${conf}"
+set +e
+/usr/local/bin/updateguest set-source "${origin}" main >"${work}/swap.out" 2>&1
+swap_status=$?
+set -e
+if [[ "${swap_status}" -eq 0 ]]; then
+  echo "set-source followed a symlinked record" >&2
+  exit 1
+fi
+if [[ "$(stat -c '%a' "${keep}")" != "600" || "$(cat "${keep}")" != "keep" ]]; then
+  echo "set-source changed the symlink target" >&2
+  exit 1
+fi
+rm -f "${conf}"
+/usr/local/bin/updateguest set-source "${origin}" main
 printf '%s\n' 'attacks-blocked'
 EOS
 )"
@@ -826,12 +1124,12 @@ EOS
   assert_contains "service-owned checkout is readable with scoped safe.directory" "$result" "restarts="
   assert_contains "two installed updates both restart the service" "$result" "restarts=2"
   assert_contains "one verified fetch installs the new origin commit" "$result" "fetches=1"
-  assert_contains "origin URL and insteadOf attacks install nothing" "$result" "attacks-blocked"
+  assert_contains "origin URL, insteadOf, gitfile, delete-record, and symlink-swap attacks install nothing" "$result" "attacks-blocked"
 }
 
 test_root_git_ignores_checkout_helpers() {
-  if ! sudo -n true >/dev/null 2>&1; then
-    skip "root git helper check needs passwordless sudo (sudo -n true)"
+  if ! gp_test_can_sudo; then
+    skip "root git helper check needs GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
     return
   fi
   local repo fs_mark ssh_mark
@@ -859,8 +1157,8 @@ test_root_git_ignores_checkout_helpers() {
 }
 
 test_root_profile_ignores_motd_script_override() {
-  if ! sudo -n true >/dev/null 2>&1; then
-    skip "root profile override check needs passwordless sudo (sudo -n true)"
+  if ! gp_test_can_sudo; then
+    skip "root profile override check needs GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
     return
   fi
   local evil out
@@ -885,6 +1183,12 @@ main() {
   test_settings_and_cache_are_not_followed
   test_refuses_foreign_command
   test_trusted_install_sources
+  test_source_url_validation
+  test_nofollow_writer_never_touches_destination
+  test_root_git_environment_and_cwd
+  test_refused_update_exits_nonzero
+  test_no_checkout_fallback_and_install_admin_requires_app
+  test_first_setup_guard
   test_no_bare_update_install
   test_motd_subcommands_exist
   test_motd_shellcheck

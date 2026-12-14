@@ -108,7 +108,11 @@ bootstrap_required_scripts() {
 install_updateguest_from_path() {
   local source_path="$1"
   if [[ -f "$source_path" ]] && grep -q -- '--install-admin' "$source_path"; then
-    bash "$source_path" --install-admin
+    if [[ "${GP_FIRST_SETUP:-}" == "1" ]]; then
+      bash "$source_path" --install-admin --record-source
+    else
+      bash "$source_path" --install-admin
+    fi
     return 0
   fi
   install -m 755 "${source_path}" /usr/local/bin/updateguest
@@ -175,7 +179,7 @@ install_node_dependencies() {
   mkdir -p "${var_app_dir}/uploads/backgrounds"
   chown -R "${var_app_user}:${var_app_group}" "${var_app_dir}" /etc/guest-portal
   bootstrap_required_scripts
-  refresh_updateguest_command
+  GP_FIRST_SETUP=1 refresh_updateguest_command
   msg_ok "Installed Node.js dependencies"
 }
 
