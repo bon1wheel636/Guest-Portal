@@ -143,7 +143,7 @@ All notable changes to this project will be documented here.
 ### Fixed
 - `settings.local` and the update-check cache are not written through a symlink. `chown -R` of the app tree puts `settings.local` back to `root:root`.
 - A container still running the 1.3.1 `updateguest` does not install the login message or `settings.local` on the first `updateguest -y`, because that old command runs the update. A second `updateguest -y`, or one `sudo updateguest --install-admin`, installs them.
-- Refreshing the admin command no longer copies `/usr/local/bin/updateguest` onto itself, and a failed refresh does not skip the service restart. Root installs `updateguest` and the login note from a verified `origin` fetch, not from the working tree. Git commands on the checkout use `-c safe.directory=<that path>` only.
+- Refreshing the admin command no longer copies `/usr/local/bin/updateguest` onto itself, and a failed refresh does not skip the service restart. Root installs `updateguest` and the login note from `/etc/guest-portal/source.conf`, recorded at setup, not from the checkout's origin URL or `insteadOf` rules. `updateguest set-source` is the only way to change that recorded URL and branch. A checkout whose origin differs is refused, and the service still restarts. Git commands run as root ignore system, global, and `insteadOf` config and do not run checkout `core.sshCommand`, `core.fsmonitor`, or hooks. The recorded source is fetched once per update. An empty or damaged mirror is recreated. Fetch warnings go to stderr. Network git calls time out.
 
 ---
 
