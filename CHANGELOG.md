@@ -146,6 +146,16 @@ All notable changes to this project will be documented here.
 
 ---
 
+## [1.3.2] - 2026-12-13
+
+### Security
+- Bump direct `multer` from 2.4.0 to 2.5.0 (`^2.5.0`) and transitive `body-parser` from 1.20.8 to 1.20.9 with `npm audit fix` (no `--force`). `body-parser` 1.20.9 stays inside Express 4.22.3's `~1.20.5` range.
+- Reachable crash fix for `body-parser` [GHSA-27r3-jxmh-p828](https://github.com/advisories/GHSA-27r3-jxmh-p828) (CVE-2026-111181). A gzip or other compressed JSON body with trailing bytes crashed the process. `express.json()` inflates compressed bodies before the rate limiter, so any JSON request could hit it. 1.20.9 returns an error for that payload and the process stays up. A normal compressed registration still succeeds.
+- `multer` [GHSA-q7qp-rjg7-q26m](https://github.com/advisories/GHSA-q7qp-rjg7-q26m) (CVE-2026-113872): an aborted upload can crash the process when an asynchronous `fileFilter` is still pending. Guest and admin filters are synchronous, so that path is not hit today; 2.5.0 removes the vulnerable library code.
+- Deferred to a separate `archiver` 8 upgrade: moderate `glob` [GHSA-c6wh-w8c3-cv3g](https://github.com/advisories/GHSA-c6wh-w8c3-cv3g) (CVE-2026-144291) on `glob` 8.1.0 via `archiver` 6, `archiver-utils`, and `zip-stream`. `glob` 14.0.6 is not a compatible override for `archiver-utils`'s `glob` 8 `sync` API, and `npm audit fix` only clears the advisory by installing breaking `archiver` 8. Admin zip downloads use `readdir-glob` and do not pass `glob` ignore patterns, so the brace-bypass is not on the request path.
+
+---
+
 ## [1.3.1] - 2026-11-28
 
 ### Fixed
