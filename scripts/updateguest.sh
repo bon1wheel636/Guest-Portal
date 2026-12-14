@@ -262,9 +262,35 @@ gp_file_is_root_locked() {
   [[ $((8#$mode & 022)) -eq 0 ]]
 }
 
+# Git on a checkout root does not own. The safe.directory value is this
+# exact path only. Never safe.directory=* and never a global git config.
+gp_git() {
+  local repo="$1"
+  shift
+  git \
+    -c "safe.directory=${repo}" \
+    -c core.hooksPath=/dev/null \
+    -c core.sshCommand=ssh \
+    -c protocol.file.allow=user \
+    -C "$repo" \
+    "$@"
+}
+
 # Accept a source the service user cannot have swapped in:
 # root-owned and locked, or a tracked file that matches git HEAD with no
 # untracked replacement.
+gp_repo_root_of() {
+  local dir="$1"
+  while [[ -n "$dir" && "$dir" != "/" ]]; do
+    if [[ -d "${dir}/.git" || -f "${dir}/.git" ]]; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+
 gp_source_is_trusted() {
   local src="$1"
   local repo rel porcelain
@@ -272,12 +298,12 @@ gp_source_is_trusted() {
   if gp_file_is_root_locked "$src"; then
     return 0
   fi
-  repo="$(git -C "$(dirname "$src")" rev-parse --show-toplevel 2>/dev/null || true)"
+  repo="$(gp_repo_root_of "$(dirname "$src")" || true)"
   [[ -n "$repo" ]] || return 1
   rel="${src#"${repo}/"}"
-  git -C "$repo" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || return 1
-  git -C "$repo" diff --quiet HEAD -- "$rel" || return 1
-  porcelain="$(git -C "$repo" status --porcelain -- "$rel" || true)"
+  gp_git "$repo" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || return 1
+  gp_git "$repo" diff --quiet HEAD -- "$rel" || return 1
+  porcelain="$(gp_git "$repo" status --porcelain -- "$rel" 2>/dev/null || true)"
   [[ -z "$porcelain" ]]
 }
 
@@ -290,6 +316,10 @@ gp_install_root_copy() {
   if [[ ! -f "$src" || -L "$src" ]]; then
     log "Refusing to install ${dest}: source ${src} is missing."
     return 1
+  fi
+  if [[ -e "$dest" && "$src" -ef "$dest" ]]; then
+    log "Skipping copy of ${dest}: source and destination are the same file."
+    return 0
   fi
   if ! gp_source_is_trusted "$src"; then
     log "Refusing to install ${dest}: ${src} is not root-owned and does not match git HEAD."
@@ -452,25 +482,130 @@ GUEST_PORTAL_MOTD=1"
   printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
 }
 
+# Root-owned bare mirror. The service user cannot move its refs.
+gp_source_mirror_dir() {
+  printf '%s' /var/lib/guest-portal/source.git
+}
+
+# Fetch origin into the mirror and return the verified branch SHA.
+# Local commits that were never fetched from origin are not used.
+gp_fetch_verified_sha() {
+  local repo="$1"
+  local url branch remote_sha mirror sha
+  url="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
+  case "$url" in
+    ''|*$'\n'*|*' '*|*'safe.directory'*|*'*'*)
+      log "Warning: origin URL is missing or not usable for a verified fetch."
+      return 1
+      ;;
+    https://*|ssh://*|git@*|/*)
+      ;;
+    *)
+      log "Warning: origin URL scheme is not accepted for a verified fetch."
+      return 1
+      ;;
+  esac
+  branch="$(gp_git "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+  branch="${branch#origin/}"
+  if [[ -z "$branch" || "$branch" == "@{u}" || "$branch" == *"/"* ]]; then
+    branch="main"
+  fi
+  case "$branch" in
+    *..*|*[!A-Za-z0-9._-]*) branch="main" ;;
+  esac
+  local -a git_safe=()
+  if [[ "$url" == /* ]]; then
+    git_safe=(-c "safe.directory=${url}")
+  fi
+  remote_sha="$(GIT_TERMINAL_PROMPT=0 git "${git_safe[@]}" ls-remote "$url" "refs/heads/${branch}" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+  if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    log "Warning: could not read the origin branch for a verified fetch."
+    return 1
+  fi
+  mirror="$(gp_source_mirror_dir)"
+  install -d -o root -g root -m 0755 "$(dirname "$mirror")"
+  if [[ ! -d "$mirror" ]]; then
+    git init --bare -q "$mirror"
+    chown -R root:root "$mirror"
+  fi
+  if ! GIT_TERMINAL_PROMPT=0 git --git-dir="$mirror" -c core.hooksPath=/dev/null "${git_safe[@]}" fetch --no-tags -q "$url" "+refs/heads/${branch}:refs/heads/${branch}"; then
+    log "Warning: verified fetch from origin failed."
+    return 1
+  fi
+  sha="$(git --git-dir="$mirror" rev-parse "refs/heads/${branch}" 2>/dev/null || true)"
+  if [[ "$sha" != "$remote_sha" ]]; then
+    log "Warning: fetched ref does not match origin."
+    return 1
+  fi
+  printf '%s' "$sha"
+}
+
+# Install one path from the verified origin commit, not from the working tree.
+gp_install_verified_path() {
+  local repo="$1"
+  local relpath="$2"
+  local dest="$3"
+  local mode="$4"
+  local sha tmp
+  sha="$(gp_fetch_verified_sha "$repo")" || return 1
+  tmp="$(mktemp "$(dirname "$(gp_source_mirror_dir)")/stage.XXXXXX")"
+  if ! git --git-dir="$(gp_source_mirror_dir)" -c core.hooksPath=/dev/null show "${sha}:${relpath}" > "$tmp"; then
+    rm -f "$tmp"
+    log "Warning: ${relpath} is not in the verified origin commit."
+    return 1
+  fi
+  if [[ ! -s "$tmp" ]]; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 644 "$tmp"
+  chown root:root "$tmp"
+  if [[ -e "$dest" && "$tmp" -ef "$dest" ]]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  gp_install_root_copy "$tmp" "$dest" "$mode"
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
 # Install or refresh the admin command and the login message. Idempotent.
-# Refuses to replace a same-named file that is not ours, and never installs
-# a command named "update".
+# The source is always the checkout's scripts/updateguest.sh, never $0.
+# A same-file copy is skipped. Failure is a warning for the caller, which
+# must still restart the service. Root installs blobs from a verified fetch
+# of origin, not from the working tree. Never installs a command named update.
 gp_install_admin_surfaces() {
-  local src_script motd_dir dir failed=0
-  src_script="${BASH_SOURCE[0]}"
-  if [[ -f "${GP_SCRIPT_DIR}/updateguest.sh" && ! -L "${GP_SCRIPT_DIR}/updateguest.sh" ]]; then
-    src_script="${GP_SCRIPT_DIR}/updateguest.sh"
+  local dir src_script motd_dir failed=0
+  dir="${APP_PATH:-}"
+  if [[ -z "$dir" ]]; then
+    dir="$(gp_configured_install_dir)"
   fi
-  gp_install_root_copy "$src_script" /usr/local/bin/updateguest 755 || failed=1
-  motd_dir="$(gp_motd_source_dir || true)"
-  if [[ -n "$motd_dir" ]]; then
-    gp_install_root_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
-    gp_install_root_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
+  src_script="${dir}/scripts/updateguest.sh"
+  if gp_is_root && [[ -d "${dir}/.git" ]]; then
+    gp_install_verified_path "$dir" "scripts/updateguest.sh" /usr/local/bin/updateguest 755 || failed=1
+    gp_install_verified_path "$dir" "scripts/motd/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
+    gp_install_verified_path "$dir" "scripts/motd/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
   else
-    log "Login message files were not found; the admin command was still refreshed."
+    if [[ ! -f "$src_script" || -L "$src_script" ]]; then
+      log "Warning: checkout script ${src_script} is missing."
+      failed=1
+    else
+      gp_install_root_copy "$src_script" /usr/local/bin/updateguest 755 || failed=1
+    fi
+    motd_dir="${dir}/scripts/motd"
+    if [[ -f "${motd_dir}/guest-portal-motd" && -f "${motd_dir}/guest-portal-profile.sh" ]]; then
+      gp_install_root_copy "${motd_dir}/guest-portal-motd" /etc/update-motd.d/90-guest-portal 755 || failed=1
+      gp_install_root_copy "${motd_dir}/guest-portal-profile.sh" /etc/profile.d/guest-portal-motd.sh 644 || failed=1
+    else
+      log "Warning: login message files were not found in ${motd_dir}."
+      failed=1
+    fi
   fi
-  dir="$(gp_configured_install_dir)"
   gp_ensure_settings_local "$dir" || failed=1
+  if [[ "$failed" -ne 0 ]]; then
+    log "Warning: the admin command or login message was not fully refreshed."
+  fi
   return "$failed"
 }
 
@@ -956,7 +1091,10 @@ run_update() {
   run_step "Finalizing ownership..." gp_chown_app_tree
 
   if [[ -f "${APP_PATH}/scripts/updateguest.sh" ]]; then
-    run_step "Refreshing admin command and login message..." gp_install_admin_surfaces
+    # A failed refresh must not skip the restart below.
+    if ! run_step "Refreshing admin command and login message..." gp_install_admin_surfaces; then
+      log "Warning: admin command refresh failed. The service restart will still run."
+    fi
   fi
 
   if [[ "$NO_RESTART" != "true" ]]; then

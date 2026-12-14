@@ -22,7 +22,13 @@ if [ "$_gp_uid" -ne 0 ]; then
 fi
 unset _gp_uid
 
-_gp_motd=${GUEST_PORTAL_MOTD_SCRIPT:-/etc/update-motd.d/90-guest-portal}
+# Root (EUID 0, or a login shell with no EUID whose id is 0) ignores
+# GUEST_PORTAL_MOTD_SCRIPT so a caller cannot point this at another file.
+if [ "${EUID:-}" = 0 ] || { [ -z "${EUID+x}" ] && [ "$(id -u 2>/dev/null || printf '%s' 1)" -eq 0 ]; }; then
+  _gp_motd=/etc/update-motd.d/90-guest-portal
+else
+  _gp_motd=${GUEST_PORTAL_MOTD_SCRIPT:-/etc/update-motd.d/90-guest-portal}
+fi
 if [ ! -r "$_gp_motd" ]; then
   unset _gp_motd
   return 0 2>/dev/null || exit 0

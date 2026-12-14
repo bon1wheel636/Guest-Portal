@@ -11,6 +11,7 @@ PROFILE="${WORKSPACE}/scripts/motd/guest-portal-profile.sh"
 
 PASSED=0
 FAILED=0
+SKIPPED=0
 
 pass() {
   echo "PASS: $1"
@@ -20,6 +21,11 @@ pass() {
 fail() {
   echo "FAIL: $1" >&2
   FAILED=$((FAILED + 1))
+}
+
+skip() {
+  echo "SKIP: $1"
+  SKIPPED=$((SKIPPED + 1))
 }
 
 assert_eq() {
@@ -97,7 +103,7 @@ test_root_ignores_env_overrides() {
     motd_cache="$(sudo -n env GUEST_PORTAL_UPDATE_CACHE=/tmp/should-not-stick GUEST_PORTAL_MOTD_SOURCED=1 bash -c 'source "$1"; guest_portal_motd_cache_file' bash "$MOTD")"
     assert_eq "root login note ignores update-cache env override" "/var/cache/guest-portal/update-check" "$motd_cache"
   else
-    fail "root ignores install-dir env overrides (sudo -n is not available)"
+    skip "root env-override checks need passwordless sudo (sudo -n true)"
   fi
 
   local shim_dir shim_log output status
@@ -311,7 +317,7 @@ test_settings_and_cache_are_not_followed() {
       fail "root-owned settings.local stays not group- or other-writable (${mode})"
     fi
   else
-    fail "settings.local is root-owned (sudo -n is not available)"
+    skip "root ownership check needs passwordless sudo (sudo -n true)"
   fi
   rm -rf "$dir" "$real" "$parent_link" "$cache_dir" "$cache_parent" "$cache_target"
 }
@@ -420,7 +426,7 @@ test_trusted_install_sources() {
     assert_eq "installed command is root-owned" "0:0" "$owner"
     assert_eq "installed command mode is 0755" "755" "$mode"
   else
-    fail "installed command is root-owned (sudo -n is not available)"
+    skip "root install ownership check needs passwordless sudo (sudo -n true)"
   fi
   rm -rf "$repo" "$dest"
 }
@@ -602,6 +608,168 @@ test_motd() {
   rm -rf "$root"
 }
 
+test_same_file_copy_is_skipped() {
+  local src out status
+  src="$(mktemp)"
+  printf '%s\n' '#!/bin/bash' '# guest-portal-managed-command' 'echo same' > "$src"
+  set +e
+  out="$(gp_install_root_copy "$src" "$src" 755 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    pass "same-file install does not fail"
+  else
+    fail "same-file install does not fail (status ${status}: ${out})"
+  fi
+  assert_contains "same-file install says why it skipped" "$out" "same file"
+  rm -f "$src"
+}
+
+test_service_owned_checkout_and_installed_updates() {
+  if ! sudo -n true >/dev/null 2>&1; then
+    skip "service-user checkout and installed update need passwordless sudo (sudo -n true)"
+    return
+  fi
+  local result
+  set +e
+  result="$(sudo -n env WORKSPACE="$WORKSPACE" bash -s <<'EOS'
+set -euo pipefail
+ws="${WORKSPACE}"
+app_user="guestportal"
+work="$(mktemp -d /tmp/gp-installed-update.XXXXXX)"
+origin="${work}/origin.git"
+seed="${work}/seed"
+shim="${work}/bin"
+slog="${work}/systemctl.log"
+backup=""
+bin_backup=""
+cfg_owner=""
+npm_shim_created=0
+cleanup() {
+  local status=$?
+  rm -rf /opt/guest-portal /var/lib/guest-portal/source.git
+  if [[ -n "${backup}" && -d "${backup}" ]]; then
+    mv "${backup}" /opt/guest-portal
+  fi
+  if [[ -n "${bin_backup}" ]]; then
+    cp -a "${bin_backup}" /usr/local/bin/updateguest
+  else
+    rm -f /usr/local/bin/updateguest
+  fi
+  if [[ -n "${cfg_owner}" && -d /etc/guest-portal ]]; then
+    chown -R "${cfg_owner}" /etc/guest-portal || true
+  fi
+  if [[ "${npm_shim_created}" == 1 ]]; then
+    rm -f /usr/local/bin/npm
+  fi
+  rm -rf "${work}"
+  exit "${status}"
+}
+if [[ ! -e /usr/local/bin/npm ]]; then
+  printf '%s\n' '#!/bin/sh' 'exit 0' > /usr/local/bin/npm
+  chmod 755 /usr/local/bin/npm
+  npm_shim_created=1
+fi
+trap cleanup EXIT
+
+getent group "${app_user}" >/dev/null 2>&1 || groupadd --system "${app_user}"
+id "${app_user}" >/dev/null 2>&1 || useradd --system --gid "${app_user}" --home-dir /opt/guest-portal --shell /usr/sbin/nologin "${app_user}"
+mkdir -p "${shim}" /etc/guest-portal
+if [[ -d /etc/guest-portal ]]; then
+  cfg_owner="$(stat -c '%u:%g' /etc/guest-portal)"
+fi
+cat > "${shim}/systemctl" <<SH
+#!/bin/sh
+printf '%s\n' "\$*" >> "${slog}"
+if [ "\${1:-}" = "is-active" ]; then
+  printf '%s\n' active
+fi
+exit 0
+SH
+chmod 755 "${shim}/systemctl"
+
+git init -q -b main "${seed}"
+git -C "${seed}" config user.email "updateguest-test@example.com"
+git -C "${seed}" config user.name "updateguest test"
+mkdir -p "${seed}/scripts/motd"
+cp "${ws}/scripts/updateguest.sh" "${seed}/scripts/updateguest.sh"
+cp "${ws}/scripts/motd/guest-portal-motd" "${seed}/scripts/motd/guest-portal-motd"
+cp "${ws}/scripts/motd/guest-portal-profile.sh" "${seed}/scripts/motd/guest-portal-profile.sh"
+printf '%s\n' '{' '  "name": "guest-portal",' '  "version": "1.4.0"' '}' > "${seed}/package.json"
+printf '%s\n' 'uploads/' 'settings.local' > "${seed}/.gitignore"
+git -C "${seed}" add -A
+git -C "${seed}" commit -q -m 'fixture'
+git init --bare -q -b main "${origin}"
+chmod -R a+rX "${work}"
+git -C "${seed}" remote add origin "${origin}"
+git -C "${seed}" push -q origin main
+
+if [[ -d /opt/guest-portal ]]; then
+  backup="${work}/opt-backup"
+  mv /opt/guest-portal "${backup}"
+fi
+if [[ -e /usr/local/bin/updateguest ]]; then
+  bin_backup="${work}/updateguest.bak"
+  cp -a /usr/local/bin/updateguest "${bin_backup}"
+fi
+git clone -q "${origin}" /opt/guest-portal
+git -C /opt/guest-portal config user.email "updateguest-test@example.com"
+git -C /opt/guest-portal config user.name "updateguest test"
+chown -R "${app_user}:${app_user}" /opt/guest-portal "${origin}"
+
+if git -C /opt/guest-portal status >/dev/null 2>&1; then
+  echo "bare git as root should refuse this checkout" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "${ws}/scripts/updateguest.sh"
+if ! gp_source_is_trusted /opt/guest-portal/scripts/updateguest.sh; then
+  echo "scoped safe.directory did not trust the service-owned checkout" >&2
+  exit 1
+fi
+
+install -m 755 "${seed}/scripts/updateguest.sh" /usr/local/bin/updateguest
+export GP_SYSTEMCTL_LOG="${slog}"
+export PATH="${shim}:/usr/bin:/bin"
+/usr/local/bin/updateguest update -y
+/usr/local/bin/updateguest update -y
+restarts="$(grep -c 'restart guest-portal' "${slog}" || true)"
+printf 'restarts=%s\n' "${restarts}"
+su -s /bin/bash -c "cd /opt/guest-portal && printf '\n# TAMPERED-LOCAL-COMMIT\n' >> scripts/motd/guest-portal-motd && git add scripts/motd/guest-portal-motd && git commit -q -m tamper" "${app_user}"
+APP_PATH=/opt/guest-portal
+gp_install_admin_surfaces >/tmp/gp-install-after-tamper.out 2>&1 || true
+if [[ -f /etc/update-motd.d/90-guest-portal ]] && grep -q 'TAMPERED-LOCAL-COMMIT' /etc/update-motd.d/90-guest-portal; then
+  echo "installed login note contains the unpushed commit" >&2
+  exit 1
+fi
+EOS
+)"
+  local status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    fail "installed updateguest twice as root (status ${status}: ${result})"
+    return
+  fi
+  assert_contains "service-owned checkout is readable with scoped safe.directory" "$result" "restarts="
+  assert_contains "two installed updates both restart the service" "$result" "restarts=2"
+  assert_not_contains "installed files ignore an unpushed local commit" "$result" "TAMPERED-LOCAL-COMMIT"
+}
+
+test_root_profile_ignores_motd_script_override() {
+  if ! sudo -n true >/dev/null 2>&1; then
+    skip "root profile override check needs passwordless sudo (sudo -n true)"
+    return
+  fi
+  local evil out
+  evil="$(mktemp)"
+  printf '%s\n' 'echo PWNED' > "$evil"
+  set +e
+  out="$(sudo -n env GUEST_PORTAL_MOTD_SCRIPT="$evil" bash --noprofile --norc -ic ". '${PROFILE}'" 2>/dev/null || true)"
+  set -e
+  assert_not_contains "root login ignores GUEST_PORTAL_MOTD_SCRIPT" "$out" "PWNED"
+  rm -f "$evil"
+}
+
 main() {
   echo "Running admin command and login message tests"
   echo ""
@@ -618,8 +786,11 @@ main() {
   test_motd_subcommands_exist
   test_motd_shellcheck
   test_motd
+  test_same_file_copy_is_skipped
+  test_service_owned_checkout_and_installed_updates
+  test_root_profile_ignores_motd_script_override
   echo ""
-  echo "Results: ${PASSED} passed, ${FAILED} failed"
+  echo "Results: ${PASSED} passed, ${FAILED} failed, ${SKIPPED} skipped"
   if [[ "$FAILED" -gt 0 ]]; then
     exit 1
   fi
