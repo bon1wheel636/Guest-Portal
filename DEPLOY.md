@@ -286,17 +286,19 @@ Root installs `updateguest` and the login message from the recorded source in `/
 
 ### Upgrade from 1.3.2 to 1.4.0
 
-Run these in this order. `<CTID>` is the Guest Portal container id on the Proxmox host. Before `updateguest -y`, read the checkout's current origin URL and upstream branch from the Proxmox host. Write both values down. The new command will refuse to install anything until those exact values are recorded.
+`<CTID>` is the Guest Portal container id on the Proxmox host. Before `updateguest -y`, read the checkout's origin URL and the bare branch name from the Proxmox host. Write both down. `git branch --show-current` prints `main`, not `origin/main`. Recording `origin/main` makes the later install look up `refs/heads/origin/main`, which is not a branch, so `--install-admin` fails and `update -y` skips the login message.
 
 ```bash
-pct exec <CTID> -- bash -c 'cd /opt/guest-portal && runuser -u guestportal -- git remote get-url origin; runuser -u guestportal -- git rev-parse --abbrev-ref @{u}'
+pct exec <CTID> -- bash -c 'cd /opt/guest-portal && runuser -u guestportal -- git remote get-url origin; runuser -u guestportal -- git branch --show-current'
 ```
 
+Steps 1–7 run as root inside the container. From the Proxmox host, run `pct enter <CTID>`, then run each command at that shell. Do not prefix them with `pct exec`.
+
 1. Update the code with the 1.3.2 command, which still works for this step: `updateguest -y`
-2. The very next root command must record the URL and branch you just read: `updateguest set-source <that URL> <that branch>`. Do not run any other root command between these two. Do not run `--install-admin` before this step. It refuses until a source is recorded.
+2. The very next root command must record the URL and the bare branch you just read: `updateguest set-source <that URL> <that branch>`. Do not run any other root command between these two. Do not run `--install-admin` before this step. It refuses until a source is recorded. If the branch value is pasted as `origin/main`, `set-source` stores `main`. A prefix of any other remote that exists in the checkout is refused. Pass the bare name, such as `main` or `release/1.4`.
 3. Install the new command and login message: `updateguest --install-admin`
 4. Run the update again: `updateguest update -y`
-5. Verify the record is `root:root` mode `0644`: `stat -c '%U:%G %a' /var/lib/guest-portal/source.conf` prints `root:root 644`.
+5. Verify the record is `root:root` mode `0644`: `stat -c '%U:%G %a' /var/lib/guest-portal/source.conf` prints `root:root 644`. The `branch=` line is the bare name (`main`), not `origin/main`.
 6. Verify the legacy file is gone: `ls /etc/guest-portal/source.conf` should fail. If that file was present, `set-source` removed it. Do not put it back.
 7. Verify the service is active: `systemctl is-active guest-portal` prints `active`.
 

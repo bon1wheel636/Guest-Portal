@@ -435,6 +435,65 @@ test_trusted_install_sources() {
   rm -rf "$repo" "$dest"
 }
 
+test_set_source_strips_origin_prefix() {
+  local repo out status
+  repo="$(mktemp -d)"
+  git init -q -b main "$repo"
+  git -C "$repo" remote add origin https://example.com/guest-portal.git
+  git -C "$repo" remote add upstream https://example.com/other.git
+
+  out="$(REPO="$repo" bash -c '
+    source "$1"
+    require_root() { :; }
+    resolve_app_dir() { printf "%s" "$REPO"; }
+    gp_write_source_conf() { printf "recorded branch=%s\n" "$2"; }
+    gp_legacy_source_conf() { printf "%s\n" /nonexistent/source.conf; }
+    run_set_source https://example.com/guest-portal.git origin/main
+  ' bash "$CLI" 2>&1)"
+  assert_contains "set-source stores origin/main as main" "$out" "recorded branch=main"
+  assert_not_contains "set-source does not store the origin/ prefix" "$out" "branch=origin/main"
+
+  out="$(REPO="$repo" bash -c '
+    source "$1"
+    require_root() { :; }
+    resolve_app_dir() { printf "%s" "$REPO"; }
+    gp_write_source_conf() { printf "recorded branch=%s\n" "$2"; }
+    gp_legacy_source_conf() { printf "%s\n" /nonexistent/source.conf; }
+    run_set_source https://example.com/guest-portal.git origin/feature/login
+  ' bash "$CLI" 2>&1)"
+  assert_contains "set-source stores origin/feature/login as feature/login" "$out" "recorded branch=feature/login"
+
+  set +e
+  out="$(REPO="$repo" bash -c '
+    source "$1"
+    require_root() { :; }
+    resolve_app_dir() { printf "%s" "$REPO"; }
+    gp_write_source_conf() { printf "recorded branch=%s\n" "$2"; }
+    gp_legacy_source_conf() { printf "%s\n" /nonexistent/source.conf; }
+    run_set_source https://example.com/guest-portal.git upstream/main
+  ' bash "$CLI" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "set-source refuses upstream/main when upstream is a remote"
+  else
+    fail "set-source refuses upstream/main when upstream is a remote"
+  fi
+  assert_contains "refusal names the other remote" "$out" "upstream"
+  assert_not_contains "a refused remote prefix is not recorded" "$out" "recorded branch="
+
+  out="$(REPO="$repo" bash -c '
+    source "$1"
+    require_root() { :; }
+    resolve_app_dir() { printf "%s" "$REPO"; }
+    gp_write_source_conf() { printf "recorded branch=%s\n" "$2"; }
+    gp_legacy_source_conf() { printf "%s\n" /nonexistent/source.conf; }
+    run_set_source https://example.com/guest-portal.git release/1.4
+  ' bash "$CLI" 2>&1)"
+  assert_contains "a slash branch that is not a remote is kept" "$out" "recorded branch=release/1.4"
+  rm -rf "$repo"
+}
+
 test_source_url_validation() {
   local url
   for url in \
@@ -1115,7 +1174,21 @@ if [[ "${bad_status}" -eq 0 || -e "${conf}" ]]; then
   echo "set-source accepted a branch starting with -" >&2
   exit 1
 fi
-/usr/local/bin/updateguest set-source "${origin}" main
+/usr/local/bin/updateguest set-source "${origin}" origin/main
+if ! grep -qx 'branch=main' "${conf}"; then
+  echo "set-source recorded origin/main instead of main ($(cat "${conf}" 2>/dev/null || true))" >&2
+  exit 1
+fi
+git -c "safe.directory=/opt/guest-portal" -C /opt/guest-portal remote add upstream https://example.com/other.git
+set +e
+/usr/local/bin/updateguest set-source "${origin}" upstream/main >"${work}/upstream-branch.out" 2>&1
+up_status=$?
+set -e
+git -c "safe.directory=/opt/guest-portal" -C /opt/guest-portal remote remove upstream
+if [[ "${up_status}" -eq 0 ]] || grep -qx 'branch=upstream/main' "${conf}"; then
+  echo "set-source accepted another remote prefix" >&2
+  exit 1
+fi
 if [[ -e /etc/guest-portal/source.conf ]]; then
   echo "set-source did not remove the legacy file" >&2
   exit 1
@@ -1240,6 +1313,7 @@ main() {
   test_settings_and_cache_are_not_followed
   test_refuses_foreign_command
   test_trusted_install_sources
+  test_set_source_strips_origin_prefix
   test_source_url_validation
   test_nofollow_writer_never_touches_destination
   test_root_git_environment_and_cwd

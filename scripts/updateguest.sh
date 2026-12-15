@@ -536,6 +536,28 @@ gp_valid_branch() {
   return 0
 }
 
+# git rev-parse --abbrev-ref @{u} prints origin/main. refs/heads/origin/main
+# is not the branch. Always drop one leading origin/. If the first segment is
+# a different remote that exists in the checkout, refuse: release/1.4 is a
+# real branch name and must be kept as written.
+gp_normalize_source_branch() {
+  local branch="$1"
+  local repo="${2:-}"
+  local prefix
+  if [[ "$branch" == origin/* ]]; then
+    printf '%s' "${branch#origin/}"
+    return 0
+  fi
+  prefix="${branch%%/*}"
+  if [[ "$prefix" != "$branch" && -n "$repo" && -e "${repo}/.git" ]]; then
+    if gp_git "$repo" remote 2>/dev/null | grep -Fxq -- "$prefix"; then
+      warn "Refusing branch '${branch}': '${prefix}' is a git remote in the checkout. Pass the bare branch name, for example main."
+      return 1
+    fi
+  fi
+  printf '%s' "$branch"
+}
+
 # Read url then branch from the root-owned record.
 gp_read_recorded_source() {
   local file url branch
@@ -1452,9 +1474,19 @@ run_set_source() {
     log "Records the git URL and branch in /var/lib/guest-portal/source.conf (root-owned)."
     log "Root installs use only that file. The checkout origin must match it."
     log "https URLs carry no user or token. A host cannot start with '-'."
+    log "Pass the bare branch (main), not origin/main. A leading origin/ is removed."
     return 0
   fi
   require_root
+  local repo=""
+  repo="$(resolve_app_dir || true)"
+  if ! branch="$(gp_normalize_source_branch "$branch" "$repo")"; then
+    return 1
+  fi
+  if [[ -z "$branch" ]]; then
+    warn "Refusing source branch."
+    return 1
+  fi
   if [[ "$url" == -* || "$branch" == -* ]]; then
     warn "Refusing source: the URL and branch cannot start with '-'."
     return 1
