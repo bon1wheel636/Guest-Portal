@@ -674,6 +674,9 @@ test_source_url_validation() {
     "https://github.com/example/\$(id).git" \
     "https://github.com/example/a|b.git" \
     "https://github.com/example/a\`id\`.git" \
+    "https://github.com/example/../evil.git" \
+    "https://github.com/../example/guest-portal.git" \
+    "https://github.com/example/foo/../../x.git" \
     "file:///tmp/guest-portal.git" \
     "/srv/git/guest-portal.git" \
     "ssh://git@github.com/example/guest-portal.git" \
@@ -1474,6 +1477,193 @@ test_root_profile_ignores_motd_script_override() {
   rm -f "$evil"
 }
 
+test_source_hosts_are_additive() {
+  local dir out
+  dir="$(mktemp -d)"
+  printf 'example.com\n' > "${dir}/source-hosts"
+  chmod 644 "${dir}/source-hosts"
+  out="$(STATE="$dir" bash -c '
+    source "$1"
+    gp_is_root() { return 0; }
+    gp_state_dir() { printf "%s" "$STATE"; }
+    if gp_source_host_allowed github.com; then echo github-open; else echo github-closed; fi
+    if gp_source_host_allowed example.com; then echo example-open; else echo example-closed; fi
+  ' bash "$CLI" 2>/dev/null)"
+  assert_contains "github.com stays allowed when source-hosts is not root-locked" "$out" "github-open"
+  assert_contains "an unlocked source-hosts file adds nothing" "$out" "example-closed"
+  out="$(STATE="$dir" bash -c '
+    source "$1"
+    gp_is_root() { return 0; }
+    gp_state_dir() { printf "%s" "$STATE"; }
+    gp_file_is_root_locked() { return 0; }
+    if gp_source_host_allowed github.com; then echo github-open; else echo github-closed; fi
+    if gp_source_host_allowed example.com; then echo example-open; else echo example-closed; fi
+    if gp_source_host_allowed evil.example; then echo evil-open; else echo evil-closed; fi
+  ' bash "$CLI" 2>/dev/null)"
+  assert_contains "github.com stays allowed when source-hosts lists other hosts" "$out" "github-open"
+  assert_contains "source-hosts adds the listed host" "$out" "example-open"
+  assert_contains "source-hosts does not allow an unlisted host" "$out" "evil-closed"
+  rm -rf "$dir"
+}
+
+test_manifest_blob_check() {
+  local dir file manifest sum
+  dir="$(mktemp -d)"
+  file="${dir}/updateguest.sh"
+  manifest="${dir}/MANIFEST.md"
+  printf 'marker\n' > "$file"
+  sum="$(sha256sum "$file" | awk '{print $1}')"
+  printf '| `%s` | 7 | `%s` |\n' "scripts/updateguest.sh" "$sum" > "$manifest"
+  if gp_manifest_blob_ok "$file" "scripts/updateguest.sh" "$manifest"; then
+    pass "MANIFEST SHA-256 accepts the matching file"
+  else
+    fail "MANIFEST SHA-256 accepts the matching file"
+  fi
+  printf 'tampered\n' >> "$file"
+  if gp_manifest_blob_ok "$file" "scripts/updateguest.sh" "$manifest"; then
+    fail "MANIFEST SHA-256 refuses a changed file"
+  else
+    pass "MANIFEST SHA-256 refuses a changed file"
+  fi
+  rm -rf "$dir"
+  if grep -q 'GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0' setup.sh scripts/setup-container.sh \
+    && grep -q 'SHA-256 does not match MANIFEST.md' setup.sh scripts/setup-container.sh \
+    && grep -q 'guest-portal/${var_bootstrap_ref}' setup.sh scripts/setup-container.sh; then
+    pass "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
+  else
+    fail "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
+  fi
+  local bootstrap_fn
+  bootstrap_fn="$(sed -n '/^install_updateguest_command()/,/^}/p' setup.sh)"
+  if [[ "$bootstrap_fn" == *'>/dev/null 2>&1'* ]]; then
+    fail "setup.sh shows bootstrap download errors"
+  else
+    pass "setup.sh shows bootstrap download errors"
+  fi
+}
+
+test_deploy_verified_tree() {
+  local work mirror seed app state sha1 sha2 out status
+  work="$(mktemp -d)"
+  mirror="${work}/source.git"
+  seed="${work}/seed"
+  app="${work}/app"
+  state="${work}/state"
+  mkdir -p "$state" "$seed/scripts"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email "updateguest-test@example.com"
+  git -C "$seed" config user.name "updateguest test"
+  printf 'lock-old\n' > "$seed/package-lock.json"
+  printf 'keep-me\n' > "$seed/KEEP.txt"
+  printf 'gone-soon\n' > "$seed/GONE.txt"
+  printf 'echo old\n' > "$seed/scripts/updateguest.sh"
+  git -C "$seed" add package-lock.json KEEP.txt GONE.txt scripts/updateguest.sh
+  git -C "$seed" commit -q -m 'v1'
+  sha1="$(git -C "$seed" rev-parse HEAD)"
+  git init --bare -q -b main "$mirror"
+  git -C "$seed" remote add origin "$mirror"
+  git -C "$seed" push -q origin main
+  git clone -q "$mirror" "$app"
+  mkdir -p "$app/uploads"
+  printf 'guest-photo\n' > "$app/uploads/keep.jpg"
+  mkdir -p "${state}/deploy.stale" "${app}/var/lib/guest-portal/deploy.stale"
+  printf 'stale\n' > "${state}/deploy.stale/file"
+  printf 'stale\n' > "${app}/var/lib/guest-portal/deploy.stale/file"
+  printf 'lock-new\n' > "$seed/package-lock.json"
+  printf 'echo new\n' > "$seed/scripts/updateguest.sh"
+  printf 'landed\n' > "$seed/MARKER.txt"
+  rm -f "$seed/GONE.txt"
+  git -C "$seed" add -A
+  git -C "$seed" commit -q -m 'v2'
+  git -C "$seed" push -q origin main
+  sha2="$(git -C "$seed" rev-parse HEAD)"
+  assert_eq "checkout starts at the old commit" "$sha1" "$(git -C "$app" rev-parse HEAD)"
+
+  set +e
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha2" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      APP_PATH="$APP"
+      DRY_RUN=false
+      gp_deploy_verified_tree
+    ' bash "$CLI" 2>&1
+  )"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    pass "deploy of a new commit exits 0"
+  else
+    fail "deploy of a new commit exits 0 (status ${status}: ${out})"
+  fi
+  assert_contains "deploy logs success only after the copy" "$out" "Deployed the verified tree."
+  assert_eq "marker file from the new commit lands in the checkout" "landed" "$(cat "$app/MARKER.txt" 2>/dev/null || true)"
+  assert_eq "deployed script is the new commit" "echo new" "$(cat "$app/scripts/updateguest.sh")"
+  if [[ ! -e "$app/GONE.txt" ]]; then
+    pass "a file deleted upstream is removed"
+  else
+    fail "a file deleted upstream is removed"
+  fi
+  assert_eq "checkout HEAD is the verified commit" "$sha2" "$(git -C "$app" rev-parse HEAD)"
+  assert_eq "guest upload survives the deploy" "guest-photo" "$(cat "$app/uploads/keep.jpg")"
+  if [[ ! -d "${state}/deploy.stale" && ! -d "${app}/var/lib/guest-portal/deploy.stale" ]]; then
+    pass "stray deploy directories are removed"
+  else
+    fail "stray deploy directories are removed"
+  fi
+  printf 'lock-dirty\n' > "$app/package-lock.json"
+  run_as_app_user() { bash -c "$1"; }
+  APP_PATH="$app" DRY_RUN=false restore_generated_lockfile
+  # shellcheck source=updateguest.sh
+  source "$CLI"
+  assert_eq "lockfile is restored from the new commit" "lock-new" "$(cat "$app/package-lock.json")"
+
+  printf 'url=https://github.com/example/guest-portal.git\nbranch=main\n' > "${state}/source.conf"
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha2" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      gp_ls_remote_sha() { printf "%s\trefs/heads/main\n" "$SHA"; }
+      export GUEST_PORTAL_UPDATE_CACHE="$STATE/update-check"
+      APP_PATH="$APP"
+      gp_refresh_update_cache
+      gp_cached_update_state
+    ' bash "$CLI" 2>/dev/null
+  )"
+  assert_eq "status reports up to date after a deploy" "no" "$out"
+
+  set +e
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha2" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      cp() { return 1; }
+      APP_PATH="$APP"
+      DRY_RUN=false
+      gp_deploy_verified_tree
+    ' bash "$CLI" 2>&1
+  )"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "a failed copy exits non-zero"
+  else
+    fail "a failed copy exits non-zero"
+  fi
+  if [[ "$out" == *"Deployed the verified tree."* ]]; then
+    fail "a failed copy does not log success"
+  else
+    pass "a failed copy does not log success"
+  fi
+  rm -rf "$work"
+}
+
 main() {
   echo "Running admin command and login message tests"
   echo ""
@@ -1488,6 +1678,9 @@ main() {
   test_trusted_install_sources
   test_set_source_strips_origin_prefix
   test_security_pass
+  test_source_hosts_are_additive
+  test_manifest_blob_check
+  test_deploy_verified_tree
   test_source_url_validation
   test_nofollow_writer_never_touches_destination
   test_root_git_environment_and_cwd

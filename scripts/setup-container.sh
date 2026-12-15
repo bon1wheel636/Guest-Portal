@@ -32,7 +32,18 @@ msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 DRY_RUN=false
 UPDATE_MODE=false
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
-var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/main"
+# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a commit
+# SHA in GUEST_PORTAL_BOOTSTRAP_REF until that tag exists.
+gp_bootstrap_ref() {
+  local ref="${GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0}"
+  if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ || "$ref" == *..* || "$ref" == -* ]]; then
+    msg_error "Refusing bootstrap ref."
+    exit 1
+  fi
+  printf '%s' "$ref"
+}
+var_bootstrap_ref="$(gp_bootstrap_ref)"
+var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/${var_bootstrap_ref}"
 var_app_dir="/opt/guest-portal"
 var_app_user="guestportal"
 var_app_group="guestportal"
@@ -83,12 +94,33 @@ gp_installed_command_trusted() {
   [[ "$owner" == "0" && $((8#$mode & 022)) -eq 0 ]]
 }
 
-# Download into a new directory under the root-owned state dir. Refuse a path
-# that already exists. Never use a fixed name in /tmp.
+# True when file's SHA-256 is the hash MANIFEST.md records for relpath.
+gp_manifest_blob_ok() {
+  local file="$1"
+  local relpath="$2"
+  local manifest="$3"
+  local line expect got needle
+  [[ -f "$file" && ! -L "$file" && -f "$manifest" && ! -L "$manifest" ]] || return 1
+  needle="$(printf '| `%s` |' "$relpath")"
+  line="$(grep -F -- "$needle" "$manifest" | head -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+  expect="$(printf '%s\n' "$line" | sed -n 's/.*`\([0-9a-f]\{64\}\)`.*/\1/p')"
+  [[ "$expect" =~ ^[0-9a-f]{64}$ ]] || return 1
+  got="$(sha256sum "$file" | awk 'NR==1 { print $1 }')"
+  [[ "$got" == "$expect" ]]
+}
+
+# Download one MANIFEST-listed file into a new directory under the root-owned
+# state dir. Refuse a path that already exists. Never use a fixed name in /tmp.
+# The caller passes a repo-relative path such as scripts/updateguest.sh.
 gp_root_download() {
-  local url="$1"
-  local name="$2"
-  local stage dest
+  local relpath="$1"
+  local name stage dest manifest
+  name="$(basename "$relpath")"
+  if [[ "$relpath" == *..* || "$name" == -* || "$name" != *.* ]]; then
+    msg_error "Refusing download: ${relpath}"
+    return 1
+  fi
   if [[ -L /var/lib/guest-portal ]]; then
     msg_error "Refusing download: /var/lib/guest-portal is a symlink"
     return 1
@@ -96,11 +128,27 @@ gp_root_download() {
   install -d -o root -g root -m 0700 /var/lib/guest-portal
   stage="$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)"
   dest="${stage}/${name}"
+  manifest="${stage}/MANIFEST.md"
   if [[ -e "$dest" || -L "$dest" ]]; then
     msg_error "Refusing download: ${dest} already exists"
+    rm -rf "$stage"
     return 1
   fi
-  curl -fsSL "$url" -o "$dest"
+  if ! curl -fsSL "${var_repo_raw}/${relpath}" -o "$dest"; then
+    msg_error "Download failed: ${var_repo_raw}/${relpath}"
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! curl -fsSL "${var_repo_raw}/MANIFEST.md" -o "$manifest"; then
+    msg_error "Download failed: ${var_repo_raw}/MANIFEST.md"
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! gp_manifest_blob_ok "$dest" "$relpath" "$manifest"; then
+    msg_error "Refusing ${relpath}: SHA-256 does not match MANIFEST.md at ${var_bootstrap_ref}"
+    rm -rf "$stage"
+    return 1
+  fi
   chmod 755 "$dest"
   printf '%s' "$dest"
 }
@@ -115,7 +163,7 @@ install_updateguest_command() {
     /usr/local/bin/updateguest --install-admin $flag
     return 0
   fi
-  staged="$(gp_root_download "${var_repo_raw}/scripts/updateguest.sh" updateguest.sh)" || return 1
+  staged="$(gp_root_download "scripts/updateguest.sh")" || return 1
   install -o root -g root -m 755 "$staged" /usr/local/bin/updateguest
   /usr/local/bin/updateguest --install-admin $flag
 }
@@ -130,12 +178,18 @@ ensure_git_safe_directory() {
 }
 
 bootstrap_required_scripts() {
-  local script
+  local script staged dest
   mkdir -p "${var_app_dir}/scripts"
   for script in setup-prompts.sh updateguest.sh; do
-    if [[ ! -f "${var_app_dir}/scripts/${script}" ]]; then
+    dest="${var_app_dir}/scripts/${script}"
+    if [[ -L "$dest" ]]; then
+      msg_error "Refusing to download ${script}: ${dest} is a symlink"
+      return 1
+    fi
+    if [[ ! -f "$dest" ]]; then
       msg_info "Downloading ${script}"
-      curl -fsSL "${var_repo_raw}/scripts/${script}" -o "${var_app_dir}/scripts/${script}"
+      staged="$(gp_root_download "scripts/${script}")" || return 1
+      cp -P "$staged" "$dest"
       msg_ok "Downloaded ${script}"
     fi
   done
@@ -207,7 +261,7 @@ load_setup_prompts() {
   gp_app_group="$var_app_group"
   gp_repo="$var_repo"
   local prompts_file
-  prompts_file="$(gp_root_download "${var_repo_raw}/scripts/setup-prompts.sh" setup-prompts.sh)" || exit 1
+  prompts_file="$(gp_root_download "scripts/setup-prompts.sh")" || exit 1
   # shellcheck source=/dev/null
   source "$prompts_file"
 }

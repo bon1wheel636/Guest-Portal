@@ -572,52 +572,62 @@ gp_legacy_source_conf() {
   printf '%s' /etc/guest-portal/source.conf
 }
 
-# Root-owned host allowlist. One host per line. Missing file means github.com.
-# A file that exists and is not root-locked is ignored, not trusted.
+# Root-owned host allowlist. One host per line. github.com is always allowed.
+# source-hosts adds hosts; it does not replace github.com. A file that exists
+# and is not root-locked is not trusted, so extra hosts in it are refused.
 gp_source_host_allowed() {
   local host="$1"
   local file line found=0
   host="${host,,}"
   [[ "$host" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || return 1
-  file="$(gp_state_dir)/source-hosts"
   if ! gp_is_root; then
     [[ "$host" == "github.com" ]]
     return
   fi
-  if [[ -e "$file" || -L "$file" ]]; then
-    if [[ -L "$file" || -L "$(dirname "$file")" || ! -f "$file" ]]; then
-      warn "Refusing source host list ${file}: it is a symlink or not a regular file."
-      return 1
-    fi
-    if ! gp_file_is_root_locked "$file"; then
-      warn "Refusing source host list ${file}: it is not a root-owned locked file."
-      return 1
-    fi
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      line="${line%%#*}"
-      line="${line//[[:space:]]/}"
-      [[ -n "$line" ]] || continue
-      if [[ "${line,,}" == "$host" ]]; then
-        found=1
-      fi
-    done < "$file"
-    [[ "$found" -eq 1 ]]
-    return
+  if [[ "$host" == "github.com" ]]; then
+    return 0
   fi
-  [[ "$host" == "github.com" ]]
+  file="$(gp_state_dir)/source-hosts"
+  if [[ ! -e "$file" && ! -L "$file" ]]; then
+    return 1
+  fi
+  if [[ -L "$file" || -L "$(dirname "$file")" || ! -f "$file" ]]; then
+    warn "Refusing source host list ${file}: it is a symlink or not a regular file."
+    return 1
+  fi
+  if ! gp_file_is_root_locked "$file"; then
+    warn "Refusing source host list ${file}: it is not a root-owned locked file."
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line//[[:space:]]/}"
+    [[ -n "$line" ]] || continue
+    if [[ "${line,,}" == "$host" ]]; then
+      found=1
+    fi
+  done < "$file"
+  [[ "$found" -eq 1 ]]
 }
 
 # https only. No userinfo, no query, no fragment, no shell metacharacters,
-# no absolute path, no file URL. The host must be on the allowlist.
+# no absolute path, no file URL, no ".." path segment. The host must be on
+# the allowlist.
 gp_valid_source_url() {
   local url="$1"
-  local host
+  local host path segment
+  local -a segments=()
   # The character class below also rejects shell metacharacters, userinfo, and spaces.
   case "$url" in
     *'?'*|*'#'*|file://*|/*) return 1 ;;
   esac
   [[ "$url" =~ ^https://([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]{1,5})?(/[A-Za-z0-9._/-]+)?$ ]] || return 1
   host="${BASH_REMATCH[1]}"
+  path="${BASH_REMATCH[3]:-}"
+  IFS='/' read -r -a segments <<< "${path#/}"
+  for segment in "${segments[@]}"; do
+    [[ "$segment" == ".." ]] && return 1
+  done
   gp_source_host_allowed "$host"
 }
 
@@ -1123,54 +1133,203 @@ pull_ff_only() {
   return "$status"
 }
 
+# Remove deploy.* directories left under the state dir, and the doubled
+# path older builds wrote under the checkout (/opt/guest-portal/var/lib/...).
+gp_remove_deploy_dirs() {
+  local root="$1"
+  local stray
+  [[ -d "$root" && ! -L "$root" ]] || return 0
+  while IFS= read -r stray; do
+    [[ -n "$stray" ]] || continue
+    if [[ -L "$stray" ]]; then
+      rm -f -- "$stray"
+    elif [[ -d "$stray" ]]; then
+      rm -rf -- "$stray"
+    fi
+  done < <(find "$root" -mindepth 1 -maxdepth 1 -name 'deploy.*' -print)
+}
+
+gp_cleanup_stray_deploy_dirs() {
+  local root parent
+  gp_remove_deploy_dirs "$(gp_state_dir)"
+  [[ -n "${APP_PATH:-}" && -d "${APP_PATH}" && ! -L "${APP_PATH}" ]] || return 0
+  root="${APP_PATH}/var/lib/guest-portal"
+  [[ -d "$root" && ! -L "$root" && ! -L "${APP_PATH}/var" && ! -L "${APP_PATH}/var/lib" ]] || return 0
+  gp_remove_deploy_dirs "$root"
+  parent="$root"
+  while [[ "$parent" == "${APP_PATH}/var"* && "$parent" != "$APP_PATH" ]]; do
+    rmdir "$parent" 2>/dev/null || break
+    parent="$(dirname "$parent")"
+  done
+}
+
+# Drop tracked files that are in HEAD and absent from the verified commit.
+# uploads, node_modules, and .git stay. Symlinks are removed, not followed.
+gp_remove_upstream_deleted_files() {
+  local sha="$1"
+  local gitdir="${APP_PATH}/.git"
+  local old new path dest parent
+  [[ -d "$gitdir" && ! -L "$gitdir" ]] || return 1
+  old="$(mktemp)"
+  new="$(mktemp)"
+  if ! gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" ls-tree -r --name-only HEAD >"$old"; then
+    rm -f "$old" "$new"
+    return 1
+  fi
+  if ! gp_git_clean --git-dir="$(gp_source_mirror_dir)" ls-tree -r --name-only "$sha" >"$new"; then
+    rm -f "$old" "$new"
+    return 1
+  fi
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    [[ -n "$path" ]] || continue
+    case "$path" in
+      uploads|uploads/*|node_modules|node_modules/*|.git|.git/*|settings.local) continue ;;
+      ..|../*|*/..|*/../*) continue ;;
+    esac
+    if grep -Fxq -- "$path" "$new"; then
+      continue
+    fi
+    dest="${APP_PATH}/${path}"
+    case "$dest" in
+      "${APP_PATH}/"*) ;;
+      *) rm -f "$old" "$new"; return 1 ;;
+    esac
+    if [[ -L "$dest" || -f "$dest" ]]; then
+      rm -f -- "$dest" || { rm -f "$old" "$new"; return 1; }
+    fi
+    parent="$(dirname "$dest")"
+    while [[ "$parent" == "${APP_PATH}/"* && "$parent" != "$APP_PATH" ]]; do
+      rmdir "$parent" 2>/dev/null || break
+      parent="$(dirname "$parent")"
+    done
+  done < "$old"
+  rm -f "$old" "$new"
+}
+
+# Point the checkout's HEAD and index at the verified commit. Does not check
+# files out again (the archive copy already did) so smudge filters stay off.
+gp_point_checkout_at_sha() {
+  local sha="$1"
+  local gitdir="${APP_PATH}/.git"
+  local mirror
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ -d "$gitdir" && ! -L "$gitdir" ]] || return 1
+  mirror="$(gp_source_mirror_dir)"
+  [[ -d "$mirror" && ! -L "$mirror" ]] || return 1
+  # The checkout does not have the new objects yet. Import that one commit
+  # from the root mirror, then point HEAD and the index at it. No checkout
+  # of file contents, so smudge filters stay off.
+  # The mirror is a local directory. Allow the file transport for this one
+  # fetch only. The path is the root-owned mirror, not a URL from the checkout.
+  gp_git_clean -c "safe.directory=${APP_PATH}" -c "safe.directory=${mirror}" -c protocol.file.allow=always --git-dir="$gitdir" fetch --no-tags -q "$mirror" "+${sha}:refs/guest-portal/verified" || return 1
+  gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" read-tree "$sha" || return 1
+  gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" update-ref HEAD "$sha" || return 1
+  gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" update-ref -d refs/guest-portal/verified
+}
+
+# True when file's SHA-256 is the hash MANIFEST.md records for relpath.
+gp_manifest_blob_ok() {
+  local file="$1"
+  local relpath="$2"
+  local manifest="$3"
+  local line expect got needle
+  [[ -f "$file" && ! -L "$file" && -f "$manifest" && ! -L "$manifest" ]] || return 1
+  needle="$(printf '| `%s` |' "$relpath")"
+  line="$(grep -F -- "$needle" "$manifest" | head -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+  expect="$(printf '%s\n' "$line" | sed -n 's/.*`\([0-9a-f]\{64\}\)`.*/\1/p')"
+  [[ "$expect" =~ ^[0-9a-f]{64}$ ]] || return 1
+  got="$(sha256sum "$file" | awk 'NR==1 { print $1 }')"
+  [[ "$got" == "$expect" ]]
+}
+
 # Replace the app tree from the root-owned mirror. git archive does not run
 # smudge filters or insteadOf. uploads, node_modules, and .git are left in
-# place. A symlink at the destination is removed, not followed.
+# place. A symlink at the destination is removed, not followed. Any copy
+# error fails the deploy. HEAD moves to the verified commit.
 gp_deploy_verified_tree() {
-  local sha mirror stage rel dest parent
+  local sha mirror stage rel dest parent list copy_failed
   if [[ "$DRY_RUN" == "true" ]]; then
     log "[dry-run] Deploying the verified tree from the recorded source..."
     return 0
   fi
+  gp_cleanup_stray_deploy_dirs
   if ! sha="$(gp_fetch_verified_sha "${APP_PATH}")"; then
     log "Error: the verified tree was not fetched."
     return 1
   fi
   mirror="$(gp_source_mirror_dir)"
+  if [[ -L "$mirror" || ! -d "$mirror" ]]; then
+    log "Error: the verified mirror is missing."
+    return 1
+  fi
   if [[ -L "$(gp_state_dir)" ]]; then
     log "Error: refusing to deploy through a symlinked state directory."
     return 1
   fi
-  install -d -o root -g root -m 0755 "$(gp_state_dir)"
+  if gp_is_root; then
+    install -d -o root -g root -m 0755 "$(gp_state_dir)"
+  else
+    mkdir -p "$(gp_state_dir)"
+  fi
   stage="$(mktemp -d "$(gp_state_dir)/deploy.XXXXXX")"
   if ! gp_git_clean --git-dir="$mirror" archive "$sha" | tar -C "$stage" -xf -; then
     rm -rf "$stage"
     log "Error: could not export the verified tree."
     return 1
   fi
+  list="$(mktemp)"
+  if ! find "$stage" -mindepth 1 -printf '%P\0' >"$list"; then
+    rm -rf "$stage"
+    rm -f "$list"
+    log "Error: could not list the verified tree."
+    return 1
+  fi
+  copy_failed=0
   while IFS= read -r -d '' rel; do
-    rel="${rel#./}"
     case "$rel" in
-      ''|uploads|uploads/*|.git|.git/*|*..*) continue ;;
+      ''|uploads|uploads/*|.git|.git/*|..|../*|*/..|*/../*) continue ;;
     esac
     dest="${APP_PATH}/${rel}"
     parent="$(dirname "$dest")"
     if [[ -L "$parent" ]]; then
-      rm -rf "$stage"
+      copy_failed=1
       log "Error: refusing to deploy ${dest}: a parent is a symlink."
-      return 1
+      break
     fi
-    mkdir -p "$parent"
+    if ! mkdir -p "$parent"; then
+      copy_failed=1
+      log "Error: could not create ${parent}."
+      break
+    fi
     if [[ -L "$dest" ]]; then
       rm -f "$dest"
     fi
     if [[ -d "${stage}/${rel}" && ! -L "${stage}/${rel}" ]]; then
-      mkdir -p "$dest"
-    else
-      cp -P "${stage}/${rel}" "$dest"
+      if ! mkdir -p "$dest"; then
+        copy_failed=1
+        log "Error: could not create ${dest}."
+        break
+      fi
+    elif ! cp -P "${stage}/${rel}" "$dest"; then
+      copy_failed=1
+      log "Error: could not copy ${rel}."
+      break
     fi
-  done < <(find "$stage" -mindepth 1 -print0)
+  done < "$list"
+  rm -f "$list"
   rm -rf "$stage"
+  if [[ "$copy_failed" -ne 0 ]]; then
+    return 1
+  fi
+  if ! gp_remove_upstream_deleted_files "$sha"; then
+    log "Error: could not remove files deleted upstream."
+    return 1
+  fi
+  if ! gp_point_checkout_at_sha "$sha"; then
+    log "Error: could not move HEAD to the verified commit."
+    return 1
+  fi
   log "Deployed the verified tree."
 }
 
@@ -1205,15 +1364,41 @@ pull_latest_code() {
 }
 
 restore_generated_lockfile() {
-  local status_line
+  local status_line sha tmp dest stage
   if [[ "$DRY_RUN" == "true" ]]; then
     return 0
   fi
   status_line="$(run_as_app_user "cd '${APP_PATH}' && git status --porcelain -- package-lock.json" || true)"
-  if [[ -n "${status_line}" ]]; then
-    log "Restoring package-lock.json after npm install..."
-    restore_checkout_path "package-lock.json"
+  if [[ -z "${status_line}" ]]; then
+    return 0
   fi
+  log "Restoring package-lock.json after npm install..."
+  # Root restores the blob of the current HEAD from the mirror. That is the
+  # commit just deployed, and it does not run checkout filters or hooks.
+  if gp_is_root && [[ -d "${APP_PATH}/.git" && ! -L "${APP_PATH}/.git" ]]; then
+    sha="$(gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="${APP_PATH}/.git" rev-parse HEAD 2>/dev/null || true)"
+    dest="${APP_PATH}/package-lock.json"
+    if [[ "$sha" =~ ^[0-9a-f]{40}$ && -d "$(gp_source_mirror_dir)" && ! -L "$(gp_source_mirror_dir)" ]]; then
+      tmp="$(mktemp)"
+      if gp_git_clean --git-dir="$(gp_source_mirror_dir)" show "${sha}:package-lock.json" >"$tmp"; then
+        if [[ -L "$(dirname "$dest")" ]]; then
+          rm -f "$tmp"
+          log "Error: refusing to restore package-lock.json through a symlink."
+          return 1
+        fi
+        if [[ -L "$dest" ]]; then
+          rm -f "$dest"
+        fi
+        stage="$(mktemp "${APP_PATH}/.package-lock.XXXXXX")"
+        cat "$tmp" > "$stage"
+        rm -f "$tmp"
+        mv -T "$stage" "$dest"
+        return 0
+      fi
+      rm -f "$tmp"
+    fi
+  fi
+  restore_checkout_path "package-lock.json"
 }
 
 run_step() {

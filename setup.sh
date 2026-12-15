@@ -115,7 +115,18 @@ var_net="dhcp"
 var_os_template=""
 var_rootfs_storage="local-lvm"
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
-var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/main"
+# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a commit
+# SHA in GUEST_PORTAL_BOOTSTRAP_REF until that tag exists.
+gp_bootstrap_ref() {
+  local ref="${GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0}"
+  if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ || "$ref" == *..* || "$ref" == -* ]]; then
+    msg_error "Refusing bootstrap ref."
+    exit 1
+  fi
+  printf '%s' "$ref"
+}
+var_bootstrap_ref="$(gp_bootstrap_ref)"
+var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/${var_bootstrap_ref}"
 var_app_dir="/opt/guest-portal"
 var_app_user="guestportal"
 var_app_group="guestportal"
@@ -152,14 +163,28 @@ install_updateguest_command() {
     install -d -o root -g root -m 0700 /var/lib/guest-portal
     stage=\$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)
     dest=\"\$stage/updateguest.sh\"
+    manifest=\"\$stage/MANIFEST.md\"
     if [ -e \"\$dest\" ]; then
       echo 'Refusing bootstrap: download path already exists' >&2
       exit 1
     fi
-    curl -fsSL '${var_repo_raw}/scripts/updateguest.sh' -o \"\$dest\"
+    if ! curl -fsSL '${var_repo_raw}/scripts/updateguest.sh' -o \"\$dest\"; then
+      echo 'Download failed: ${var_repo_raw}/scripts/updateguest.sh' >&2
+      exit 1
+    fi
+    if ! curl -fsSL '${var_repo_raw}/MANIFEST.md' -o \"\$manifest\"; then
+      echo 'Download failed: ${var_repo_raw}/MANIFEST.md' >&2
+      exit 1
+    fi
+    expect=\$(awk -F'\`' '\$2 == \"scripts/updateguest.sh\" { print \$4; exit }' \"\$manifest\")
+    got=\$(sha256sum \"\$dest\" | awk 'NR==1 { print \$1 }')
+    if [ -z \"\$expect\" ] || [ \"\$got\" != \"\$expect\" ]; then
+      echo 'Refusing scripts/updateguest.sh: SHA-256 does not match MANIFEST.md at ${var_bootstrap_ref}' >&2
+      exit 1
+    fi
     install -o root -g root -m 755 \"\$dest\" /usr/local/bin/updateguest
     /usr/local/bin/updateguest --install-admin ${admin_flag}
-  " >/dev/null 2>&1
+  "
 }
 
 resolve_script_dir() {
