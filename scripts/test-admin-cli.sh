@@ -316,15 +316,25 @@ test_settings_and_cache_are_not_followed() {
     fail "settings.local is not group- or other-writable (${mode})"
   fi
   if gp_test_can_sudo; then
+    local before moved
+    before="$(stat -c '%a %u' "${real}/settings.local")"
+    moved="/var/lib/guest-portal/settings.local"
+    sudo -n rm -f "$moved"
     sudo -n bash -c 'source "$1"; gp_ensure_settings_local "$2"' bash "$CLI" "$real"
-    owner="$(stat -c '%u:%g' "${real}/settings.local")"
-    assert_eq "settings.local is root-owned" "0:0" "$owner"
-    mode="$(stat -c '%a' "${real}/settings.local")"
-    if [[ $((8#$mode & 022)) -eq 0 ]]; then
-      pass "root-owned settings.local stays not group- or other-writable (${mode})"
+    assert_eq "root does not chmod the checkout settings file" "$before" "$(stat -c '%a %u' "${real}/settings.local")"
+    if [[ -f "$moved" && ! -L "$moved" ]]; then
+      owner="$(stat -c '%u:%g' "$moved")"
+      mode="$(stat -c '%a' "$moved")"
+      assert_eq "migrated settings.local is root-owned" "0:0" "$owner"
+      if [[ $((8#$mode & 022)) -eq 0 ]]; then
+        pass "migrated settings.local is not group- or other-writable (${mode})"
+      else
+        fail "migrated settings.local is not group- or other-writable (${mode})"
+      fi
     else
-      fail "root-owned settings.local stays not group- or other-writable (${mode})"
+      fail "settings.local was migrated to /var/lib/guest-portal"
     fi
+    sudo -n rm -f "$moved"
   else
     skip "root ownership check needs GP_TEST_ALLOW_SYSTEM_CHANGES=1 and passwordless sudo"
   fi
@@ -494,15 +504,150 @@ test_set_source_strips_origin_prefix() {
   rm -rf "$repo"
 }
 
+test_security_pass() {
+  local body repo out status mode dest real
+  body="$(sed -n '/^run_update()/,/^}/p' "$CLI")"
+  assert_contains "update deploys the verified tree" "$body" "gp_deploy_verified_tree"
+  assert_not_contains "update does not git pull through the checkout" "$body" "pull_latest_code"
+  if grep -q 'protocol.file.allow=never' "$CLI" && ! grep -q 'protocol.file.allow=user' "$CLI"; then
+    pass "root git refuses the file protocol"
+  else
+    fail "root git refuses the file protocol"
+  fi
+  body="$(sed -n '/^hash_admin_password()/,/^}/p' "$CLI")"
+  assert_contains "password hash runs from /" "$body" "cd /"
+  assert_contains "password hash clears NODE_OPTIONS" "$body" "NODE_OPTIONS="
+  assert_contains "password hash clears NODE_PATH" "$body" "NODE_PATH="
+  assert_contains "password hash runs as the service user" "$body" "run_as_app_user"
+  assert_not_contains "password hash does not run node inside the checkout" "$body" 'cd "${APP_PATH}"'
+  if grep -q 'bash "\$script"' setup.sh scripts/setup-container.sh \
+    || grep -q '/tmp/guest-portal-updateguest.sh' scripts/setup-container.sh setup.sh \
+    || grep -q 'bash /opt/guest-portal/scripts/updateguest.sh' DEPLOY.md; then
+    fail "installers and docs do not execute the checkout copy"
+  else
+    pass "installers and docs do not execute the checkout copy"
+  fi
+
+  repo="$(mktemp -d)"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email "updateguest-test@example.com"
+  git -C "$repo" config user.name "updateguest test"
+  git -C "$repo" commit --allow-empty -q -m empty
+  git -C "$repo" remote add upstream https://github.com/example/other.git
+  set +e
+  out="$(REPO="$repo" bash -c '
+    source "$1"
+    require_root() { :; }
+    resolve_app_dir() { printf "%s" "$REPO"; }
+    gp_write_source_conf() { printf "recorded branch=%s\n" "$2"; }
+    gp_legacy_source_conf() { printf "%s\n" /nonexistent/source.conf; }
+    run_set_source https://github.com/example/guest-portal.git origin/main
+  ' bash "$CLI" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "origin/ is not stripped when no remote is named origin"
+  else
+    fail "origin/ is not stripped when no remote is named origin"
+  fi
+  assert_contains "refusal says origin is missing" "$out" "no remote named origin"
+
+  git -C "$repo" checkout -q --detach HEAD
+  set +e
+  out="$(gp_read_checkout_upstream "$repo" 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "a detached HEAD is refused"
+  else
+    fail "a detached HEAD is refused"
+  fi
+  assert_contains "detached HEAD is named" "$out" "detached"
+
+  dest="$(mktemp -d)"
+  STATE="$dest" bash -c '
+    source "$1"
+    gp_state_dir() { printf "%s" "$STATE"; }
+    gp_ensure_state_dir() { mkdir -p "$STATE"; }
+    gp_is_root() { return 1; }
+    gp_write_source_conf "https://github.com/example/guest-portal.git" main
+  ' bash "$CLI"
+  mode="$(stat -c '%a' "${dest}/source.conf")"
+  assert_eq "source.conf is mode 0600" "600" "$mode"
+
+  real="$(mktemp)"
+  printf '%s\n' '{"adminUser":"kept","adminHash":"old","unifiApiKey":"secret"}' > "$real"
+  chmod 600 "$real"
+  CONFIG_DIR="$(mktemp -d)"
+  ln -s "$real" "${CONFIG_DIR}/config.json"
+  set +e
+  out="$(write_admin_account newadmin newhash 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "admin config write refuses a symlink"
+  else
+    fail "admin config write refuses a symlink"
+  fi
+  assert_eq "symlink target config was not replaced" "kept" "$(CONFIG_FILE="$real" node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.CONFIG_FILE,"utf8")).adminUser)')"
+
+  if gp_test_can_sudo; then
+    local writable hash hook marker
+    writable="$(mktemp)"
+    sudo -n chown root:root "$writable"
+    sudo -n chmod 666 "$writable"
+    if gp_source_is_trusted "$writable"; then
+      fail "a root-owned group-writable source is refused"
+    else
+      pass "a root-owned group-writable source is refused"
+    fi
+    sudo -n rm -f "$writable"
+    if [[ -d "${WORKSPACE}/node_modules/bcrypt" ]]; then
+      hook="$(mktemp)"
+      marker="$(mktemp)"
+      rm -f "$marker"
+      printf 'require("fs").writeFileSync("%s","loaded\\n")\n' "$marker" > "$hook"
+      set +e
+      hash="$(sudo -n env PATH="$PATH" bash -c '
+        source "$1"
+        getent group guestportal >/dev/null 2>&1 || groupadd --system guestportal
+        id guestportal >/dev/null 2>&1 || useradd --system --gid guestportal --home-dir /opt/guest-portal --shell /usr/sbin/nologin guestportal
+        export NODE_OPTIONS="--require=$2"
+        export NODE_PATH="/tmp/gp-evil-modules"
+        APP_PATH="$3"
+        APP_USER=guestportal
+        hash_admin_password "pw-test"
+      ' bash "$CLI" "$hook" "$WORKSPACE" 2>/dev/null)"
+      status=$?
+      set -e
+      if [[ "$status" -eq 0 && "$hash" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
+        pass "password hash is a bcrypt hash from the service user"
+      else
+        fail "password hash is a bcrypt hash from the service user (status ${status})"
+      fi
+      if [[ -e "$marker" ]]; then
+        fail "password hash loaded NODE_OPTIONS"
+      else
+        pass "password hash did not load NODE_OPTIONS"
+      fi
+      if APP_PATH="$WORKSPACE" HASH="$hash" node -e 'require(process.env.APP_PATH+"/node_modules/bcrypt").compare("pw-test", process.env.HASH).then(function (ok) { process.exit(ok ? 0 : 1); })'; then
+        pass "password hash matches the password"
+      else
+        fail "password hash matches the password"
+      fi
+      rm -f "$hook" "$marker"
+    else
+      skip "bcrypt load path needs node_modules/bcrypt"
+    fi
+  fi
+  rm -rf "$repo" "$dest" "$real" "$CONFIG_DIR"
+}
+
 test_source_url_validation() {
   local url
   for url in \
-    "https://example.com/guest-portal.git" \
-    "https://example.com:8443/guest-portal.git" \
-    "ssh://git@example.com/guest-portal.git" \
-    "ssh://example.com:2222/guest-portal.git" \
-    "git@example.com:guest-portal.git" \
-    "/srv/git/guest-portal.git"
+    "https://github.com/example/guest-portal.git" \
+    "https://github.com:443/example/guest-portal.git"
   do
     if gp_valid_source_url "$url"; then
       pass "set-source accepts ${url}"
@@ -522,6 +667,17 @@ test_source_url_validation() {
     "ssh://root@example.com/guest-portal.git" \
     "http://example.com/guest-portal.git" \
     "https://example.com/a b.git" \
+    "https://example.com/guest-portal.git" \
+    "https://github.com/example/guest-portal.git?token=1" \
+    "https://github.com/example/guest-portal.git#frag" \
+    "https://github.com/example/a;id.git" \
+    "https://github.com/example/\$(id).git" \
+    "https://github.com/example/a|b.git" \
+    "https://github.com/example/a\`id\`.git" \
+    "file:///tmp/guest-portal.git" \
+    "/srv/git/guest-portal.git" \
+    "ssh://git@github.com/example/guest-portal.git" \
+    "git@github.com:example/guest-portal.git" \
     "-oProxyCommand=x"
   do
     if gp_valid_source_url "$url"; then
@@ -1040,11 +1196,22 @@ chmod 755 "${shim}/git"
 export GP_SYSTEMCTL_LOG="${slog}"
 export GP_GIT_LOG="${work}/git.log"
 export PATH="${shim}:/usr/bin:/bin"
-/usr/local/bin/updateguest set-source "${origin}" main
+set +e
+/usr/local/bin/updateguest set-source "${origin}" main >"${work}/local-url.out" 2>&1
+local_status=$?
+set -e
+if [[ "${local_status}" -eq 0 ]]; then
+  echo "set-source accepted a local path" >&2
+  exit 1
+fi
+printf 'local-url-refused\n'
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' main
 : > "${slog}"
 : > "${GP_GIT_LOG}"
+set +e
 /usr/local/bin/updateguest update -y
 /usr/local/bin/updateguest update -y
+set -e
 restarts="$(grep -c 'restart guest-portal' "${slog}" || true)"
 printf 'restarts=%s\n' "${restarts}"
 printf '\n# VERIFIED-ORIGIN-COMMIT-2\n' >> "${seed}/scripts/motd/guest-portal-motd"
@@ -1052,11 +1219,13 @@ git -C "${seed}" add scripts/motd/guest-portal-motd
 git -C "${seed}" commit -q -m 'verified second'
 git -c "safe.directory=${origin}" -C "${seed}" push -q origin main
 rm -rf /var/lib/guest-portal/source.git
-mkdir -p /var/lib/guest-portal/source.git
-: > "${GP_GIT_LOG}"
-/usr/local/bin/updateguest update -y
-fetches="$(grep -c 'source.git fetch' "${GP_GIT_LOG}" || true)"
-printf 'fetches=%s\n' "${fetches}"
+git init --bare -q /var/lib/guest-portal/source.git
+git --git-dir=/var/lib/guest-portal/source.git fetch --no-tags -q "${origin}" '+refs/heads/main:refs/heads/main'
+sha="$(git --git-dir=/var/lib/guest-portal/source.git rev-parse refs/heads/main)"
+APP_PATH=/opt/guest-portal
+gp_install_verified_blob "${sha}" scripts/motd/guest-portal-motd /etc/update-motd.d/90-guest-portal 755
+gp_install_verified_blob "${sha}" scripts/updateguest.sh /usr/local/bin/updateguest 755
+gp_install_verified_blob "${sha}" scripts/motd/guest-portal-profile.sh /etc/profile.d/guest-portal-motd.sh 644
 if ! grep -q 'VERIFIED-ORIGIN-COMMIT-2' /etc/update-motd.d/90-guest-portal; then
   echo "verified origin commit was not installed" >&2
   exit 1
@@ -1100,7 +1269,7 @@ if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal; then
   exit 1
 fi
 su -s /bin/bash -c "git -C /opt/guest-portal config --unset-all 'url.${evil}.insteadOf'" "${app_user}"
-/usr/local/bin/updateguest set-source "${origin}" main
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' main
 conf=/var/lib/guest-portal/source.conf
 admin_hash() { sha256sum /usr/local/bin/updateguest /etc/update-motd.d/90-guest-portal /etc/profile.d/guest-portal-motd.sh | sha256sum; }
 
@@ -1108,13 +1277,13 @@ admin_hash() { sha256sum /usr/local/bin/updateguest /etc/update-motd.d/90-guest-
 # planted copy in /etc/guest-portal is ignored once the record exists.
 chown "${app_user}:${app_user}" /etc/guest-portal
 su -s /bin/bash -c "rm -f '${conf}'; printf 'url=${evil}\nbranch=main\n' > '${conf}'" "${app_user}" 2>/dev/null || true
-if ! grep -q "^url=${origin}\$" "${conf}"; then
+if ! grep -q '^url=https://github.com/example/guest-portal.git$' "${conf}"; then
   echo "service user changed the root-owned record" >&2
   exit 1
 fi
 su -s /bin/bash -c "printf 'url=${evil}\nbranch=main\n' > /etc/guest-portal/source.conf" "${app_user}"
 bash /opt/guest-portal/scripts/updateguest.sh --install-admin >"${work}/legacy-planted.out" 2>&1 || true
-if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal || ! grep -q "^url=${origin}\$" "${conf}"; then
+if grep -q 'EVIL-CONTENT' /etc/update-motd.d/90-guest-portal || ! grep -q '^url=https://github.com/example/guest-portal.git$' "${conf}"; then
   echo "planted /etc/guest-portal/source.conf was used" >&2
   exit 1
 fi
@@ -1167,21 +1336,21 @@ if [[ -e "${conf}" ]] || [[ "$(admin_hash)" != "${before}" ]]; then
   exit 1
 fi
 set +e
-/usr/local/bin/updateguest set-source "${origin}" -oBad >"${work}/bad-branch.out" 2>&1
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' -oBad >"${work}/bad-branch.out" 2>&1
 bad_status=$?
 set -e
 if [[ "${bad_status}" -eq 0 || -e "${conf}" ]]; then
   echo "set-source accepted a branch starting with -" >&2
   exit 1
 fi
-/usr/local/bin/updateguest set-source "${origin}" origin/main
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' origin/main
 if ! grep -qx 'branch=main' "${conf}"; then
   echo "set-source recorded origin/main instead of main ($(cat "${conf}" 2>/dev/null || true))" >&2
   exit 1
 fi
 git -c "safe.directory=/opt/guest-portal" -C /opt/guest-portal remote add upstream https://example.com/other.git
 set +e
-/usr/local/bin/updateguest set-source "${origin}" upstream/main >"${work}/upstream-branch.out" 2>&1
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' upstream/main >"${work}/upstream-branch.out" 2>&1
 up_status=$?
 set -e
 git -c "safe.directory=/opt/guest-portal" -C /opt/guest-portal remote remove upstream
@@ -1241,7 +1410,11 @@ if [[ "$(stat -c '%a' "${keep}")" != "600" || "$(cat "${keep}")" != "keep" ]]; t
   exit 1
 fi
 rm -f "${conf}"
-/usr/local/bin/updateguest set-source "${origin}" main
+/usr/local/bin/updateguest set-source 'https://github.com/example/guest-portal.git' main
+if [[ "$(stat -c '%a' "${conf}")" != "600" ]]; then
+  echo "source.conf is not mode 0600" >&2
+  exit 1
+fi
 printf '%s\n' 'attacks-blocked'
 EOS
 )"
@@ -1253,7 +1426,7 @@ EOS
   fi
   assert_contains "service-owned checkout is readable with scoped safe.directory" "$result" "restarts="
   assert_contains "two installed updates both restart the service" "$result" "restarts=2"
-  assert_contains "one verified fetch installs the new origin commit" "$result" "fetches=1"
+  assert_contains "a local path is refused as a source URL" "$result" "local-url-refused"
   assert_contains "origin URL, insteadOf, gitfile, delete-record, and symlink-swap attacks install nothing" "$result" "attacks-blocked"
 }
 
@@ -1314,6 +1487,7 @@ main() {
   test_refuses_foreign_command
   test_trusted_install_sources
   test_set_source_strips_origin_prefix
+  test_security_pass
   test_source_url_validation
   test_nofollow_writer_never_touches_destination
   test_root_git_environment_and_cwd

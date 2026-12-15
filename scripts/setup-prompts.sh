@@ -10,7 +10,7 @@ gp_repo="${gp_repo:-https://github.com/bon1wheel636/guest-portal.git}"
 GP_SETUP_MODE="${GP_SETUP_MODE:-fresh}"
 
 run_as_app_user() {
-  su -s /bin/bash -c "$1" "${gp_app_user}"
+  su --whitelist-environment=ADMIN_PASS,APP_PATH,NODE_BIN -s /bin/bash -c "$1" "${gp_app_user}"
 }
 
 gp_ensure_git_safe_directory() {
@@ -353,7 +353,26 @@ gp_prompt_admin_password() {
 
 gp_hash_admin_password() {
   local password="$1"
-  ADMIN_PASS="$password" node -e 'require("bcrypt").hash(process.env.ADMIN_PASS,10).then(console.log)'
+  local app="${gp_app_dir:-/opt/guest-portal}"
+  local user="${gp_app_user:-guestportal}"
+  local node_bin resolved owner mode
+  node_bin="$(command -v node 2>/dev/null || true)"
+  resolved="$(readlink -f "$node_bin" 2>/dev/null || true)"
+  if [[ ! "$resolved" =~ ^/[A-Za-z0-9._/-]+$ || -L "$resolved" || ! -f "$resolved" ]]; then
+    return 1
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    owner="$(stat -c '%u' "$resolved" 2>/dev/null || echo 1)"
+    mode="$(stat -c '%a' "$resolved" 2>/dev/null || echo 666)"
+    if [[ "$owner" != "0" || $((8#$mode & 022)) -ne 0 ]]; then
+      return 1
+    fi
+    cd /
+    ADMIN_PASS="$password" APP_PATH="$app" NODE_BIN="$resolved" su --whitelist-environment=ADMIN_PASS,APP_PATH,NODE_BIN -s /bin/bash -c 'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS,10).then(function (h){process.stdout.write(h+\"\\n\")})"' "$user"
+    return
+  fi
+  cd /
+  ADMIN_PASS="$password" APP_PATH="$app" env -u NODE_OPTIONS -u NODE_PATH "$resolved" -e 'require(process.env.APP_PATH + "/node_modules/bcrypt").hash(process.env.ADMIN_PASS,10).then(console.log)'
 }
 
 gp_prompt_new_admin_credentials() {

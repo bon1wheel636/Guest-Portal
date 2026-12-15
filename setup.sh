@@ -132,14 +132,33 @@ install_updateguest_command() {
   # --install-admin refreshes updateguest and the login message, and refuses
   # to overwrite a same-named file that is not ours. Older checkouts only
   # have the plain install.
+  # Never execute the checkout copy. Use the root-owned command, or a
+  # download into a new directory under /var/lib/guest-portal.
   pct exec "$target_ct" -- bash -c "
-    script='${var_app_dir}/scripts/updateguest.sh'
-    if [ -f \"\$script\" ] && grep -q -- '--install-admin' \"\$script\"; then
-      git -c 'safe.directory=${var_app_dir}' -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C '${var_app_dir}' rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
-      bash \"\$script\" --install-admin ${admin_flag}
-    elif [ -f \"\$script\" ]; then
-      install -m 755 \"\$script\" /usr/local/bin/updateguest
+    set -e
+    installed=/usr/local/bin/updateguest
+    if [ -f \"\$installed\" ] && [ ! -L \"\$installed\" ]; then
+      owner=\$(stat -c %u \"\$installed\")
+      mode=\$(stat -c %a \"\$installed\")
+      if [ \"\$owner\" = 0 ] && [ \$((8#\$mode & 022)) -eq 0 ]; then
+        \"\$installed\" --install-admin ${admin_flag}
+        exit 0
+      fi
     fi
+    if [ -L /var/lib/guest-portal ]; then
+      echo 'Refusing bootstrap: /var/lib/guest-portal is a symlink' >&2
+      exit 1
+    fi
+    install -d -o root -g root -m 0700 /var/lib/guest-portal
+    stage=\$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)
+    dest=\"\$stage/updateguest.sh\"
+    if [ -e \"\$dest\" ]; then
+      echo 'Refusing bootstrap: download path already exists' >&2
+      exit 1
+    fi
+    curl -fsSL '${var_repo_raw}/scripts/updateguest.sh' -o \"\$dest\"
+    install -o root -g root -m 755 \"\$dest\" /usr/local/bin/updateguest
+    /usr/local/bin/updateguest --install-admin ${admin_flag}
   " >/dev/null 2>&1
 }
 

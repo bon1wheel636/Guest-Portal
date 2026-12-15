@@ -170,11 +170,22 @@ gp_install_dir_from_settings() {
     fi
     return 1
   fi
+  if gp_is_root; then
+    local root_file
+    root_file="$(gp_state_dir)/settings.local"
+    [[ -f "$root_file" && ! -L "$root_file" && ! -L "$(dirname "$root_file")" ]] || return 1
+    gp_file_is_root_locked "$root_file" || return 1
+    dir="$(gp_read_setting GUEST_PORTAL_DIR "$root_file" || true)"
+    if gp_valid_install_dir "$dir"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    return 1
+  fi
   local -a candidates=()
-  if ! gp_is_root && [[ -f "${GP_SCRIPT_DIR}/../settings.local" ]]; then
+  if [[ -f "${GP_SCRIPT_DIR}/../settings.local" && ! -L "${GP_SCRIPT_DIR}/../settings.local" ]]; then
     candidates+=("${GP_SCRIPT_DIR}/../settings.local")
   fi
-  candidates+=("${APP_DIR}/settings.local" "${LEGACY_DIR}/settings.local")
   for candidate in "${candidates[@]}"; do
     [[ -f "$candidate" && ! -L "$candidate" ]] || continue
     dir="$(gp_read_setting GUEST_PORTAL_DIR "$candidate" || true)"
@@ -294,7 +305,7 @@ gp_git_clean() {
     -c core.sshCommand=ssh \
     -c core.hooksPath=/dev/null \
     -c protocol.ext.allow=never \
-    -c protocol.file.allow=user \
+    -c protocol.file.allow=never \
     -c http.lowSpeedLimit=1000 \
     -c http.lowSpeedTime=20 \
     "$@"
@@ -391,6 +402,7 @@ gp_path_or_parent_is_symlink() {
 gp_write_file_nofollow() {
   local dest="$1"
   local mode="$2"
+  local owner="${3:-}"
   local parent tmp
   parent="$(dirname "$dest")"
   if gp_path_or_parent_is_symlink "$dest"; then
@@ -411,9 +423,13 @@ gp_write_file_nofollow() {
     return 1
   fi
   chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
-  if gp_is_root && ! chown -h root:root "$tmp"; then
-    rm -f "$tmp"
-    return 1
+  if gp_is_root; then
+    if [[ -n "$owner" ]]; then
+      chown -h "$owner" "$tmp" || { rm -f "$tmp"; return 1; }
+    elif ! chown -h root:root "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
   fi
   if gp_path_or_parent_is_symlink "$dest"; then
     rm -f "$tmp"
@@ -427,63 +443,109 @@ gp_write_file_nofollow() {
   return 0
 }
 
-# After chown -R guestportal, put settings.local back to root and drop
-# group/other write. A symlink is left untouched.
-gp_protect_settings_local() {
-  local dir="${1:-}"
-  local file
-  [[ -n "$dir" ]] || return 0
-  if [[ -L "$dir" ]]; then
-    log "Leaving ${dir}/settings.local unchanged because the directory is a symlink."
-    return 0
-  fi
-  file="${dir}/settings.local"
-  if [[ ! -e "$file" && ! -L "$file" ]]; then
-    return 0
-  fi
-  if [[ -L "$file" ]]; then
-    log "Leaving ${file} unchanged because it is a symlink."
-    return 0
-  fi
-  chmod 644 "$file" || return 1
-  if gp_is_root; then
-    chown root:root "$file"
-  fi
-  return 0
-}
-
-# source.conf lives in /var/lib/guest-portal and is never part of this chown.
+# settings.local is root-owned under /var/lib/guest-portal. Never chmod or
+# chown a copy that still sits in the service-owned checkout.
 gp_chown_app_tree() {
   chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
-  gp_protect_settings_local "${APP_PATH}"
+  gp_migrate_checkout_settings "${APP_PATH}" || true
+  gp_migrate_checkout_settings "${LEGACY_DIR}" || true
+}
+
+# Read a regular file without following a symlink swapped in underneath.
+gp_read_nofollow() {
+  local path="$1"
+  python3 - "$path" <<'PY'
+import os, sys
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as handle:
+    sys.stdout.buffer.write(handle.read())
+PY
+}
+
+gp_settings_file() {
+  if gp_is_root || [[ -z "${1:-}" ]]; then
+    printf '%s/settings.local' "$(gp_state_dir)"
+    return 0
+  fi
+  printf '%s/settings.local' "$1"
+}
+
+# Copy one checkout settings.local into the root-owned state dir. Validate
+# the bytes first. Do not follow a symlink, and do not chmod or chown the
+# checkout path. A file already in the state dir wins.
+gp_migrate_checkout_settings() {
+  local dir="$1"
+  local old dest body
+  gp_is_root || return 0
+  [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || return 0
+  old="${dir}/settings.local"
+  dest="$(gp_settings_file)"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    return 0
+  fi
+  if [[ -L "$old" ]]; then
+    warn "Ignoring ${old}: it is a symlink and was not migrated."
+    return 0
+  fi
+  [[ -f "$old" ]] || return 0
+  if ! body="$(gp_read_nofollow "$old")"; then
+    warn "Ignoring ${old}: it could not be read without following a symlink."
+    return 0
+  fi
+  case "$body" in
+    *'$('*|*'`'*)
+      warn "Ignoring ${old}: unsafe contents were not migrated."
+      return 0
+      ;;
+  esac
+  gp_ensure_state_dir || return 1
+  printf '%s' "$body" | gp_write_file_nofollow "$dest" 644
+  log "Moved settings to ${dest}. The checkout copy was left unchanged."
 }
 
 # Create settings.local when it is missing. Never overwrite a live value.
-# Never follow a symlink, and never leave the file writable by the service user.
+# Root writes only under /var/lib/guest-portal. A non-root caller (the test
+# suite) may pass a private directory.
 gp_ensure_settings_local() {
   local dir="$1"
   local file body
   gp_valid_install_dir "$dir" || return 0
-  if [[ -L "$dir" ]]; then
-    log "Refusing to write ${dir}/settings.local: the directory is a symlink."
-    return 1
-  fi
-  [[ -d "$dir" ]] || return 0
-  file="${dir}/settings.local"
-  if [[ -L "$file" ]]; then
-    log "Refusing to write ${file}: it is a symlink."
-    return 1
-  fi
-  if [[ -e "$file" && ! -f "$file" ]]; then
-    log "Refusing to write ${file}: not a regular file."
-    return 1
-  fi
-  if [[ -f "$file" ]] && grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
-    gp_protect_settings_local "$dir"
-    return 0
+  if gp_is_root; then
+    gp_migrate_checkout_settings "$dir" || return 1
+    file="$(gp_settings_file)"
+    gp_ensure_state_dir || return 1
+    if [[ -L "$file" || -L "$(dirname "$file")" ]]; then
+      log "Refusing to write ${file}: the path or its parent is a symlink."
+      return 1
+    fi
+    if [[ -f "$file" ]] && grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
+      return 0
+    fi
+  else
+    if [[ -L "$dir" ]]; then
+      log "Refusing to write ${dir}/settings.local: the directory is a symlink."
+      return 1
+    fi
+    [[ -d "$dir" ]] || return 0
+    file="$(gp_settings_file "$dir")"
+    if [[ -L "$file" ]]; then
+      log "Refusing to write ${file}: it is a symlink."
+      return 1
+    fi
+    if [[ -e "$file" && ! -f "$file" ]]; then
+      log "Refusing to write ${file}: not a regular file."
+      return 1
+    fi
+    if [[ -f "$file" ]] && grep -qE '^[[:space:]]*GUEST_PORTAL_DIR=' "$file" 2>/dev/null; then
+      return 0
+    fi
   fi
   if [[ -f "$file" ]]; then
-    body="$(cat "$file")"$'\n'"GUEST_PORTAL_DIR=${dir}"
+    body="$(gp_read_nofollow "$file")"$'\n'"GUEST_PORTAL_DIR=${dir}"
   else
     body="# Local Guest Portal settings. This file is not committed.
 # Set GUEST_PORTAL_MOTD=0 to hide the login message.
@@ -510,23 +572,53 @@ gp_legacy_source_conf() {
   printf '%s' /etc/guest-portal/source.conf
 }
 
-# Accepts https://host[:port]/path, ssh://[git@]host[:port]/path, git@host:path,
-# and an absolute local path. A host never starts with '-', so it cannot be
-# read as an ssh option. https URLs carry no userinfo (no embedded token), and
-# ssh URLs allow no user other than the plain name git.
+# Root-owned host allowlist. One host per line. Missing file means github.com.
+# A file that exists and is not root-locked is ignored, not trusted.
+gp_source_host_allowed() {
+  local host="$1"
+  local file line found=0
+  host="${host,,}"
+  [[ "$host" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || return 1
+  file="$(gp_state_dir)/source-hosts"
+  if ! gp_is_root; then
+    [[ "$host" == "github.com" ]]
+    return
+  fi
+  if [[ -e "$file" || -L "$file" ]]; then
+    if [[ -L "$file" || -L "$(dirname "$file")" || ! -f "$file" ]]; then
+      warn "Refusing source host list ${file}: it is a symlink or not a regular file."
+      return 1
+    fi
+    if ! gp_file_is_root_locked "$file"; then
+      warn "Refusing source host list ${file}: it is not a root-owned locked file."
+      return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="${line//[[:space:]]/}"
+      [[ -n "$line" ]] || continue
+      if [[ "${line,,}" == "$host" ]]; then
+        found=1
+      fi
+    done < "$file"
+    [[ "$found" -eq 1 ]]
+    return
+  fi
+  [[ "$host" == "github.com" ]]
+}
+
+# https only. No userinfo, no query, no fragment, no shell metacharacters,
+# no absolute path, no file URL. The host must be on the allowlist.
 gp_valid_source_url() {
   local url="$1"
-  local host='([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])'
-  local port='(:[0-9]{1,5})?'
-  local path='[^[:space:]]*'
+  local host
+  # The character class below also rejects shell metacharacters, userinfo, and spaces.
   case "$url" in
-    ''|*$'\n'*|*' '*|*'safe.directory'*|*'*'*) return 1 ;;
-    /*) return 0 ;;
+    *'?'*|*'#'*|file://*|/*) return 1 ;;
   esac
-  [[ "$url" =~ ^https://${host}${port}/${path}$ ]] && return 0
-  [[ "$url" =~ ^ssh://(git@)?${host}${port}/${path}$ ]] && return 0
-  [[ "$url" =~ ^git@${host}:[^-[:space:]]${path}$ ]] && return 0
-  return 1
+  [[ "$url" =~ ^https://([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]{1,5})?(/[A-Za-z0-9._/-]+)?$ ]] || return 1
+  host="${BASH_REMATCH[1]}"
+  gp_source_host_allowed "$host"
 }
 
 gp_valid_branch() {
@@ -536,17 +628,20 @@ gp_valid_branch() {
   return 0
 }
 
-# git rev-parse --abbrev-ref @{u} prints origin/main. refs/heads/origin/main
-# is not the branch. Always drop one leading origin/. If the first segment is
-# a different remote that exists in the checkout, refuse: release/1.4 is a
-# real branch name and must be kept as written.
+# git prints the upstream as origin/main. Drop that prefix only when a remote
+# named origin exists. Any other remote prefix is refused. release/1.4 is a
+# real branch name and is kept.
 gp_normalize_source_branch() {
   local branch="$1"
   local repo="${2:-}"
   local prefix
   if [[ "$branch" == origin/* ]]; then
-    printf '%s' "${branch#origin/}"
-    return 0
+    if [[ -n "$repo" && -e "${repo}/.git" ]] && gp_git "$repo" remote 2>/dev/null | grep -Fxq -- origin; then
+      printf '%s' "${branch#origin/}"
+      return 0
+    fi
+    warn "Refusing branch '${branch}': there is no remote named origin. Pass the bare branch name."
+    return 1
   fi
   prefix="${branch%%/*}"
   if [[ "$prefix" != "$branch" && -n "$repo" && -e "${repo}/.git" ]]; then
@@ -605,7 +700,7 @@ gp_write_source_conf() {
   gp_ensure_state_dir || return 1
   body="url=${url}
 branch=${branch}"
-  printf '%s\n' "$body" | gp_write_file_nofollow "$file" 644
+  printf '%s\n' "$body" | gp_write_file_nofollow "$file" 600
 }
 
 # 1.3.2 never wrote /etc/guest-portal/source.conf, and the service user owns
@@ -627,6 +722,38 @@ gp_is_first_setup() {
   [[ ! -e /usr/local/bin/updateguest && ! -L /usr/local/bin/updateguest ]]
 }
 
+# Literal remote.origin.url from the git dir. Does not apply insteadOf, and
+# does not follow a .git symlink or gitfile.
+gp_checkout_origin_url() {
+  local repo="$1"
+  [[ -d "${repo}/.git" && ! -L "${repo}/.git" ]] || return 1
+  gp_git_clean -c "safe.directory=${repo}" --git-dir="${repo}/.git" config --local --get remote.origin.url
+}
+
+# Bare upstream branch. Refuses a detached HEAD. Strips the remote only after
+# confirming that remote exists in the git dir.
+gp_read_checkout_upstream() {
+  local repo="$1"
+  local head remote merge
+  [[ -d "${repo}/.git" && ! -L "${repo}/.git" ]] || return 1
+  if ! head="$(gp_git_clean -c "safe.directory=${repo}" --git-dir="${repo}/.git" symbolic-ref --short HEAD 2>/dev/null)"; then
+    warn "Refusing to read the upstream branch: HEAD is detached. Check out a branch first."
+    return 1
+  fi
+  remote="$(gp_git_clean -c "safe.directory=${repo}" --git-dir="${repo}/.git" config --local --get "branch.${head}.remote" 2>/dev/null || true)"
+  merge="$(gp_git_clean -c "safe.directory=${repo}" --git-dir="${repo}/.git" config --local --get "branch.${head}.merge" 2>/dev/null || true)"
+  merge="${merge#refs/heads/}"
+  if [[ -z "$remote" || -z "$merge" || "$merge" == refs/* ]]; then
+    warn "Refusing to read the upstream branch: ${head} has no upstream."
+    return 1
+  fi
+  if ! gp_git_clean -c "safe.directory=${repo}" --git-dir="${repo}/.git" config --local --get "remote.${remote}.url" >/dev/null 2>&1; then
+    warn "Refusing to read the upstream branch: remote ${remote} does not exist."
+    return 1
+  fi
+  printf '%s' "$merge"
+}
+
 # Record the checkout origin at first setup only. On an existing install a
 # missing record is never re-created from the checkout: the service user owns
 # the checkout, so its origin is not evidence of where root should install from.
@@ -637,11 +764,12 @@ gp_record_source_first_setup() {
     warn "Not recording a source: this is not a first setup. Run: updateguest set-source <url> <branch>"
     return 0
   fi
-  url="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
-  branch="$(gp_git "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-  branch="${branch#origin/}"
-  if [[ -z "$branch" || "$branch" == '@{u}' ]]; then
-    branch="main"
+  if ! url="$(gp_checkout_origin_url "$repo" 2>/dev/null)"; then
+    warn "Not recording a source: the checkout origin could not be read."
+    return 1
+  fi
+  if ! branch="$(gp_read_checkout_upstream "$repo")"; then
+    return 1
   fi
   gp_write_source_conf "$url" "$branch"
 }
@@ -654,7 +782,7 @@ gp_checkout_matches_recorded_source() {
     warn "Refusing to update: no recorded source. Run: updateguest set-source <url> <branch>"
     return 1
   fi
-  checkout="$(gp_git "$repo" remote get-url origin 2>/dev/null || true)"
+  checkout="$(gp_checkout_origin_url "$repo" 2>/dev/null || true)"
   if [[ "$checkout" != "$recorded" ]]; then
     warn "Refusing to update: the checkout origin does not match the recorded source in /var/lib/guest-portal/source.conf."
     warn "Run: updateguest set-source <url> <branch>"
@@ -911,7 +1039,23 @@ gp_args_request_help() {
 }
 
 run_as_app_user() {
-  su -s /bin/bash -c "$1" "${APP_USER}"
+  # Whitelist is empty unless the caller set these for password hashing.
+  su --whitelist-environment=ADMIN_PASS,APP_PATH,NODE_BIN -s /bin/bash -c "$1" "${APP_USER}"
+}
+
+# Absolute node binary, resolved by root. Refuses a group-writable or
+# non-root path so the service user cannot choose what root executes.
+gp_root_node_bin() {
+  local bin resolved owner mode
+  bin="$(command -v node 2>/dev/null || true)"
+  [[ -n "$bin" ]] || return 1
+  resolved="$(readlink -f "$bin" 2>/dev/null || true)"
+  [[ "$resolved" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ -f "$resolved" && ! -L "$resolved" ]] || return 1
+  owner="$(stat -c '%u' "$resolved" 2>/dev/null || echo 1)"
+  mode="$(stat -c '%a' "$resolved" 2>/dev/null || echo 666)"
+  [[ "$owner" == "0" && $((8#$mode & 022)) -eq 0 ]] || return 1
+  printf '%s' "$resolved"
 }
 
 ensure_git_safe_directory() {
@@ -964,7 +1108,8 @@ pull_ff_only() {
   status=0
   run_as_app_user "cd '${APP_PATH}' && timeout 30 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never pull --ff-only" 2>"$err_file" || status=$?
   if [[ -s "$err_file" ]]; then
-    cat "$err_file" >&2
+    # Git's own text can contain the remote URL. Do not print it.
+    log "Warning: git reported an error. The remote response was discarded."
   fi
   if [[ "$status" -eq 0 ]]; then
     rm -f "$err_file"
@@ -976,6 +1121,57 @@ pull_ff_only() {
   fi
   rm -f "$err_file"
   return "$status"
+}
+
+# Replace the app tree from the root-owned mirror. git archive does not run
+# smudge filters or insteadOf. uploads, node_modules, and .git are left in
+# place. A symlink at the destination is removed, not followed.
+gp_deploy_verified_tree() {
+  local sha mirror stage rel dest parent
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[dry-run] Deploying the verified tree from the recorded source..."
+    return 0
+  fi
+  if ! sha="$(gp_fetch_verified_sha "${APP_PATH}")"; then
+    log "Error: the verified tree was not fetched."
+    return 1
+  fi
+  mirror="$(gp_source_mirror_dir)"
+  if [[ -L "$(gp_state_dir)" ]]; then
+    log "Error: refusing to deploy through a symlinked state directory."
+    return 1
+  fi
+  install -d -o root -g root -m 0755 "$(gp_state_dir)"
+  stage="$(mktemp -d "$(gp_state_dir)/deploy.XXXXXX")"
+  if ! gp_git_clean --git-dir="$mirror" archive "$sha" | tar -C "$stage" -xf -; then
+    rm -rf "$stage"
+    log "Error: could not export the verified tree."
+    return 1
+  fi
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    case "$rel" in
+      ''|uploads|uploads/*|.git|.git/*|*..*) continue ;;
+    esac
+    dest="${APP_PATH}/${rel}"
+    parent="$(dirname "$dest")"
+    if [[ -L "$parent" ]]; then
+      rm -rf "$stage"
+      log "Error: refusing to deploy ${dest}: a parent is a symlink."
+      return 1
+    fi
+    mkdir -p "$parent"
+    if [[ -L "$dest" ]]; then
+      rm -f "$dest"
+    fi
+    if [[ -d "${stage}/${rel}" && ! -L "${stage}/${rel}" ]]; then
+      mkdir -p "$dest"
+    else
+      cp -P "${stage}/${rel}" "$dest"
+    fi
+  done < <(find "$stage" -mindepth 1 -print0)
+  rm -rf "$stage"
+  log "Deployed the verified tree."
 }
 
 pull_latest_code() {
@@ -1056,6 +1252,8 @@ require_root() {
     exit 1
   fi
   gp_warn_legacy_source_conf
+  gp_migrate_checkout_settings "$APP_DIR" || true
+  gp_migrate_checkout_settings "$LEGACY_DIR" || true
 }
 
 require_app() {
@@ -1129,36 +1327,68 @@ admin_account_state() {
 write_admin_account() {
   local username="$1"
   local hash="$2"
+  local path json
+  path="$(config_file)"
   mkdir -p "${CONFIG_DIR}"
-  CONFIG_FILE="$(config_file)" ADMIN_USER="$username" ADMIN_HASH="$hash" node -e '
+  if [[ -L "$path" || -L "${CONFIG_DIR}" ]]; then
+    log "Refusing to write ${path}: the path or its parent is a symlink."
+    return 1
+  fi
+  json="$(CONFIG_FILE="$path" ADMIN_USER="$username" ADMIN_HASH="$hash" node -e '
     var fs = require("fs");
     var path = process.env.CONFIG_FILE;
-    var config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, "utf8")) : {};
+    var config = {};
+    if (fs.existsSync(path)) {
+      var st = fs.lstatSync(path);
+      if (st.isSymbolicLink()) process.exit(2);
+      var flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+      var fd = fs.openSync(path, flags);
+      config = JSON.parse(fs.readFileSync(fd, "utf8"));
+      fs.closeSync(fd);
+    }
     config.adminUser = process.env.ADMIN_USER;
     config.adminHash = process.env.ADMIN_HASH;
     if (config.uploadDir === undefined) config.uploadDir = "";
     if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
-    fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
-  '
-  own_config_file "$(config_file)"
+    process.stdout.write(JSON.stringify(config, null, 2) + "\n");
+  ')" || return 1
+  printf '%s' "$json" | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
 }
 
 clear_admin_sessions() {
+  local path="${CONFIG_DIR}/admin-sessions.json"
   mkdir -p "${CONFIG_DIR}"
-  printf '%s\n' '{}' > "${CONFIG_DIR}/admin-sessions.json"
-  own_config_file "${CONFIG_DIR}/admin-sessions.json"
+  if [[ -L "$path" || -L "${CONFIG_DIR}" ]]; then
+    log "Refusing to write ${path}: the path or its parent is a symlink."
+    return 1
+  fi
+  printf '%s\n' '{}' | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
 }
 
 hash_admin_password() {
   local password="$1"
-  if [[ ! -d "${APP_PATH}/node_modules/bcrypt" ]]; then
+  local hash
+  if [[ ! -d "${APP_PATH}/node_modules/bcrypt" || -L "${APP_PATH}/node_modules" || -L "${APP_PATH}/node_modules/bcrypt" ]]; then
     log "Error: bcrypt is not installed in ${APP_PATH}. Run: updateguest update -y"
     exit 1
   fi
-  (
-    cd "${APP_PATH}"
-    ADMIN_PASS="$password" node -e "require('bcrypt').hash(process.env.ADMIN_PASS, 10).then(function (hash) { process.stdout.write(hash); })"
-  )
+  # Run as the service user, from /, with Node's path options cleared.
+  # Only a bcrypt-shaped hash is accepted back.
+  local node_bin
+  node_bin="$(gp_root_node_bin)" || {
+    log "Error: node is not a root-owned binary."
+    exit 1
+  }
+  hash="$(
+    cd /
+    ADMIN_PASS="$password" APP_PATH="$APP_PATH" NODE_BIN="$node_bin" run_as_app_user \
+      'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 10).then(function (h) { process.stdout.write(h); })"'
+  )"
+  if [[ ! "$hash" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
+    log "Error: password hash was refused."
+    exit 1
+  fi
+  printf '%s' "$hash"
 }
 
 valid_admin_username() {
@@ -1276,7 +1506,10 @@ run_update() {
   if [[ "$skip_code_update" -eq 0 ]]; then
   run_step "Fixing ownership..." gp_chown_app_tree
   ensure_git_safe_directory "${APP_PATH}"
-  pull_latest_code
+  if ! run_step "Deploying the verified tree..." gp_deploy_verified_tree; then
+    log "Error: verified deploy failed in ${APP_PATH}."
+    exit 1
+  fi
   run_step "Installing npm dependencies..." run_as_app_user "cd '${APP_PATH}' && npm install"
   restore_generated_lockfile
   run_step "Ensuring upload directories exist..." bash -c "mkdir -p '${APP_PATH}/uploads/backgrounds'"
@@ -1473,8 +1706,8 @@ run_set_source() {
     log "Usage: updateguest set-source <url> <branch>"
     log "Records the git URL and branch in /var/lib/guest-portal/source.conf (root-owned)."
     log "Root installs use only that file. The checkout origin must match it."
-    log "https URLs carry no user or token. A host cannot start with '-'."
-    log "Pass the bare branch (main), not origin/main. A leading origin/ is removed."
+    log "https URLs only, single-quoted, host on the allowlist (default github.com)."
+    log "Pass the bare branch (main). origin/main is stored as main only when a remote named origin exists."
     return 0
   fi
   require_root

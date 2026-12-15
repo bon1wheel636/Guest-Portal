@@ -73,13 +73,51 @@ prompt_yes_no() {
   [[ "${answer,,}" == "y" ]]
 }
 
-install_updateguest_command() {
-  local script="${var_app_dir}/scripts/updateguest.sh"
-  if [[ -f "$script" ]]; then
-    # Scoped to this checkout. Do not set safe.directory=*.
-    git -c "safe.directory=${var_app_dir}" -c core.fsmonitor=false -c core.sshCommand=ssh -c core.hooksPath=/dev/null -c protocol.ext.allow=never -C "${var_app_dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1 || true
-    bash "$script" --install-admin
+# A root-owned command that the service user cannot rewrite.
+gp_installed_command_trusted() {
+  local path="/usr/local/bin/updateguest"
+  local owner mode
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  owner="$(stat -c '%u' "$path" 2>/dev/null || echo 1)"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || echo 666)"
+  [[ "$owner" == "0" && $((8#$mode & 022)) -eq 0 ]]
+}
+
+# Download into a new directory under the root-owned state dir. Refuse a path
+# that already exists. Never use a fixed name in /tmp.
+gp_root_download() {
+  local url="$1"
+  local name="$2"
+  local stage dest
+  if [[ -L /var/lib/guest-portal ]]; then
+    msg_error "Refusing download: /var/lib/guest-portal is a symlink"
+    return 1
   fi
+  install -d -o root -g root -m 0700 /var/lib/guest-portal
+  stage="$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)"
+  dest="${stage}/${name}"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    msg_error "Refusing download: ${dest} already exists"
+    return 1
+  fi
+  curl -fsSL "$url" -o "$dest"
+  chmod 755 "$dest"
+  printf '%s' "$dest"
+}
+
+install_updateguest_command() {
+  local first="${1:-}"
+  local flag="" staged
+  if [[ "$first" == "first" ]]; then
+    flag="--record-source"
+  fi
+  if gp_installed_command_trusted; then
+    /usr/local/bin/updateguest --install-admin $flag
+    return 0
+  fi
+  staged="$(gp_root_download "${var_repo_raw}/scripts/updateguest.sh" updateguest.sh)" || return 1
+  install -o root -g root -m 755 "$staged" /usr/local/bin/updateguest
+  /usr/local/bin/updateguest --install-admin $flag
 }
 
 run_as_app_user() {
@@ -105,31 +143,9 @@ bootstrap_required_scripts() {
   chown -R "${var_app_user}:${var_app_group}" "${var_app_dir}/scripts"
 }
 
-install_updateguest_from_path() {
-  local source_path="$1"
-  local first_setup="${2:-}"
-  if [[ -f "$source_path" ]] && grep -q -- '--install-admin' "$source_path"; then
-    if [[ "$first_setup" == "first" ]]; then
-      bash "$source_path" --install-admin --record-source
-    else
-      bash "$source_path" --install-admin
-    fi
-    return 0
-  fi
-  install -m 755 "${source_path}" /usr/local/bin/updateguest
-}
-
 refresh_updateguest_command() {
   local first_setup="${1:-}"
-  if [[ -f "${var_app_dir}/scripts/updateguest.sh" ]] && grep -q 'run_as_app_user' "${var_app_dir}/scripts/updateguest.sh" 2>/dev/null; then
-    install_updateguest_from_path "${var_app_dir}/scripts/updateguest.sh" "$first_setup"
-    return 0
-  fi
-
-  msg_info "Refreshing updateguest command"
-  curl -fsSL "${var_repo_raw}/scripts/updateguest.sh" -o /tmp/guest-portal-updateguest.sh
-  install_updateguest_from_path /tmp/guest-portal-updateguest.sh "$first_setup"
-  msg_ok "updateguest command refreshed"
+  install_updateguest_command "$first_setup"
 }
 
 discard_installer_script_changes() {
@@ -190,12 +206,8 @@ load_setup_prompts() {
   gp_app_user="$var_app_user"
   gp_app_group="$var_app_group"
   gp_repo="$var_repo"
-  bootstrap_required_scripts
-  local prompts_file="${var_app_dir}/scripts/setup-prompts.sh"
-  if [[ ! -f "$prompts_file" ]]; then
-    msg_error "Missing setup prompts helper: ${prompts_file}"
-    exit 1
-  fi
+  local prompts_file
+  prompts_file="$(gp_root_download "${var_repo_raw}/scripts/setup-prompts.sh" setup-prompts.sh)" || exit 1
   # shellcheck source=/dev/null
   source "$prompts_file"
 }

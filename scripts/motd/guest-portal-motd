@@ -63,7 +63,25 @@ guest_portal_motd_settings_file() {
     fi
     return 1
   fi
-  for _gp_candidate in /opt/guest-portal/settings.local /root/guest-portal/settings.local; do
+  if guest_portal_motd_is_root; then
+    _gp_candidate=/var/lib/guest-portal/settings.local
+    if [ -f "$_gp_candidate" ] && [ ! -L "$_gp_candidate" ]; then
+      _gp_owner=$(stat -c '%u' "$_gp_candidate" 2>/dev/null || printf '%s' 1)
+      _gp_mode=$(stat -c '%a' "$_gp_candidate" 2>/dev/null || printf '%s' 666)
+      _gp_other=${_gp_mode#"${_gp_mode%?}"}
+      _gp_rest=${_gp_mode%?}
+      _gp_group=${_gp_rest#"${_gp_rest%?}"}
+      case "${_gp_group}${_gp_other}" in
+        *2*|*3*|*6*|*7*) _gp_owner=1 ;;
+      esac
+      if [ "$_gp_owner" = 0 ]; then
+        printf '%s' "$_gp_candidate"
+        return 0
+      fi
+    fi
+    return 1
+  fi
+  for _gp_candidate in /var/lib/guest-portal/settings.local /opt/guest-portal/settings.local /root/guest-portal/settings.local; do
     if [ -f "$_gp_candidate" ] && [ ! -L "$_gp_candidate" ]; then
       printf '%s' "$_gp_candidate"
       return 0
