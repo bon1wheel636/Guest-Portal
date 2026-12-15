@@ -286,15 +286,19 @@ Root installs `updateguest` and the login message from the recorded source in `/
 
 ### Upgrade from 1.3.2 to 1.4.0
 
-Run these as root in this order. Do not run `--install-admin` or `updateguest -y` before step 3, because both refuse until a source is recorded.
+Run these in this order. `<CTID>` is the Guest Portal container id on the Proxmox host. Before `updateguest -y`, read the checkout's current origin URL and upstream branch from the Proxmox host. Write both values down. The new command will refuse to install anything until those exact values are recorded.
 
-1. Update the code (the old 1.3.2 command still works for this): `updateguest -y`
-2. Check for a leftover legacy record. It should print nothing: `ls -l /etc/guest-portal/source.conf`. If it exists, do not trust it. Step 3 removes it.
-3. Record the source as the very next root command: `updateguest set-source https://example.com/guest-portal.git main` (use your real repository URL and branch).
-4. Install the new command and login message: `updateguest --install-admin`
-5. Run the update again: `updateguest update -y`
+```bash
+pct exec <CTID> -- bash -c 'cd /opt/guest-portal && runuser -u guestportal -- git remote get-url origin; runuser -u guestportal -- git rev-parse --abbrev-ref @{u}'
+```
 
-Verify with `ls -l /var/lib/guest-portal/source.conf` (owner `root root`) and `ls /etc/guest-portal/source.conf` (should not exist).
+1. Update the code with the 1.3.2 command, which still works for this step: `updateguest -y`
+2. The very next root command must record the URL and branch you just read: `updateguest set-source <that URL> <that branch>`. Do not run any other root command between these two. Do not run `--install-admin` before this step. It refuses until a source is recorded.
+3. Install the new command and login message: `updateguest --install-admin`
+4. Run the update again: `updateguest update -y`
+5. Verify the record is `root:root` mode `0644`: `stat -c '%U:%G %a' /var/lib/guest-portal/source.conf` prints `root:root 644`.
+6. Verify the legacy file is gone: `ls /etc/guest-portal/source.conf` should fail. If that file was present, `set-source` removed it. Do not put it back.
+7. Verify the service is active: `systemctl is-active guest-portal` prints `active`.
 
 Use `setup.sh --update` when you also need to rewrite the systemd service, fix `/etc/guest-portal` ownership, or change the NAS upload path with prompts. Use `updateguest` for routine code updates from the LXC console.
 
