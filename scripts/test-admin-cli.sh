@@ -1664,6 +1664,163 @@ test_deploy_verified_tree() {
   rm -rf "$work"
 }
 
+test_deploy_removes_odd_names_and_refuses_nondest() {
+  local work mirror seed app state sha nl_name uni_name out status
+  work="$(mktemp -d)"
+  mirror="${work}/source.git"
+  seed="${work}/seed"
+  app="${work}/app"
+  state="${work}/state"
+  mkdir -p "$state" "$seed"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email "updateguest-test@example.com"
+  git -C "$seed" config user.name "updateguest test"
+  printf 'keep\n' > "$seed/KEEP.txt"
+  nl_name="$(printf 'we\nird.txt')"
+  uni_name="$(printf 'caf\303\251.txt')"
+  printf 'newline-name\n' > "${seed}/${nl_name}"
+  printf 'accented\n' > "${seed}/${uni_name}"
+  git -C "$seed" add -A
+  git -C "$seed" commit -q -m 'odd names'
+  git init --bare -q -b main "$mirror"
+  git -C "$seed" remote add origin "$mirror"
+  git -C "$seed" push -q origin main
+  git clone -q "$mirror" "$app"
+  rm -f "${seed}/${nl_name}" "${seed}/${uni_name}"
+  printf 'ok\n' > "$seed/OK.txt"
+  git -C "$seed" add -A
+  git -C "$seed" commit -q -m 'drop odd names'
+  git -C "$seed" push -q origin main
+  sha="$(git -C "$seed" rev-parse HEAD)"
+  set +e
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      APP_PATH="$APP"
+      DRY_RUN=false
+      gp_deploy_verified_tree
+    ' bash "$CLI" 2>&1
+  )"
+  status=$?
+  set -e
+  if [[ "$status" -eq 0 ]]; then
+    pass "deploy that deletes odd names exits 0"
+  else
+    fail "deploy that deletes odd names exits 0 (status ${status}: ${out})"
+  fi
+  if python3 -c 'import os,sys; sys.exit(0 if not os.path.lexists(sys.argv[1]) else 1)' "${app}/${nl_name}"; then
+    pass "a file whose name contains a newline is removed"
+  else
+    fail "a file whose name contains a newline is removed"
+  fi
+  if python3 -c 'import os,sys; sys.exit(0 if not os.path.lexists(sys.argv[1]) else 1)' "${app}/${uni_name}"; then
+    pass "a file whose name contains non-ASCII bytes is removed"
+  else
+    fail "a file whose name contains non-ASCII bytes is removed"
+  fi
+  assert_eq "a normal new file still lands" "ok" "$(cat "$app/OK.txt" 2>/dev/null || true)"
+
+  # A second commit adds NOTE.txt as a file. The checkout has a directory there.
+  printf 'note\n' > "$seed/NOTE.txt"
+  git -C "$seed" add NOTE.txt
+  git -C "$seed" commit -q -m 'add note'
+  git -C "$seed" push -q origin main
+  sha="$(git -C "$seed" rev-parse HEAD)"
+  mkdir -p "$app/NOTE.txt"
+  printf 'inside\n' > "$app/NOTE.txt/inside"
+  set +e
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      APP_PATH="$APP"
+      DRY_RUN=false
+      gp_deploy_verified_tree
+    ' bash "$CLI" 2>&1
+  )"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    pass "deploy refuses a directory where a file should go"
+  else
+    fail "deploy refuses a directory where a file should go"
+  fi
+  assert_contains "directory destination names the refusal" "$out" "not a regular file or symlink"
+  if [[ "$out" == *"Deployed the verified tree."* ]]; then
+    fail "a directory destination does not log success"
+  else
+    pass "a directory destination does not log success"
+  fi
+  if [[ -d "$app/NOTE.txt" && -f "$app/NOTE.txt/inside" && ! -f "$app/NOTE.txt/NOTE.txt" ]]; then
+    pass "deploy does not copy the file into the directory"
+  else
+    fail "deploy does not copy the file into the directory"
+  fi
+
+  rm -rf "$app/NOTE.txt"
+  mkfifo "$app/NOTE.txt"
+  set +e
+  out="$(
+    APP="$app" MIRROR="$mirror" STATE="$state" SHA="$sha" bash -c '
+      source "$1"
+      gp_state_dir() { printf "%s" "$STATE"; }
+      gp_source_mirror_dir() { printf "%s" "$MIRROR"; }
+      gp_fetch_verified_sha() { printf "%s" "$SHA"; }
+      APP_PATH="$APP"
+      DRY_RUN=false
+      gp_deploy_verified_tree
+    ' bash "$CLI" 2>&1
+  )"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 && "$out" == *"not a regular file or symlink"* ]]; then
+    pass "deploy refuses a fifo where a file should go"
+  else
+    fail "deploy refuses a fifo where a file should go (status ${status})"
+  fi
+  rm -rf "$work"
+}
+
+test_bootstrap_ref_shape() {
+  local script dir out status sha
+  sha="0123456789abcdef0123456789abcdef01234567"
+  for script in setup.sh scripts/setup-container.sh; do
+    dir="$(mktemp -d)"
+    sed -n '/^gp_bootstrap_ref()/,/^}/p' "$script" > "$dir/fn.sh"
+    out="$(env -u GUEST_PORTAL_BOOTSTRAP_REF bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" 2>"$dir/err")"
+    assert_eq "${script} defaults to v1.4.0" "v1.4.0" "$out"
+    out="$(GUEST_PORTAL_BOOTSTRAP_REF=v2.0.1 bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh")"
+    assert_eq "${script} accepts a vX.Y.Z tag" "v2.0.1" "$out"
+    out="$(GUEST_PORTAL_BOOTSTRAP_REF="$sha" bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh")"
+    assert_eq "${script} accepts a 40-character SHA" "$sha" "$out"
+    set +e
+    out="$(GUEST_PORTAL_BOOTSTRAP_REF=main bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" 2>&1)"
+    status=$?
+    set -e
+    if [[ "$status" -ne 0 ]]; then
+      pass "${script} refuses the branch name main"
+    else
+      fail "${script} refuses the branch name main"
+    fi
+    assert_contains "${script} refusal names the allowed forms" "$out" "40-character commit SHA"
+    set +e
+    GUEST_PORTAL_BOOTSTRAP_REF=v1.4 bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" >/dev/null 2>&1
+    status=$?
+    set -e
+    if [[ "$status" -ne 0 ]]; then
+      pass "${script} refuses a tag that is not vX.Y.Z"
+    else
+      fail "${script} refuses a tag that is not vX.Y.Z"
+    fi
+    rm -rf "$dir"
+  done
+}
+
 main() {
   echo "Running admin command and login message tests"
   echo ""
@@ -1681,6 +1838,8 @@ main() {
   test_source_hosts_are_additive
   test_manifest_blob_check
   test_deploy_verified_tree
+  test_deploy_removes_odd_names_and_refuses_nondest
+  test_bootstrap_ref_shape
   test_source_url_validation
   test_nofollow_writer_never_touches_destination
   test_root_git_environment_and_cwd

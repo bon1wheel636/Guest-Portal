@@ -1172,21 +1172,22 @@ gp_remove_upstream_deleted_files() {
   [[ -d "$gitdir" && ! -L "$gitdir" ]] || return 1
   old="$(mktemp)"
   new="$(mktemp)"
-  if ! gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" ls-tree -r --name-only HEAD >"$old"; then
+  # -z keeps names that contain newlines or non-ASCII bytes intact.
+  if ! gp_git_clean -c "safe.directory=${APP_PATH}" --git-dir="$gitdir" ls-tree -r -z --name-only HEAD >"$old"; then
     rm -f "$old" "$new"
     return 1
   fi
-  if ! gp_git_clean --git-dir="$(gp_source_mirror_dir)" ls-tree -r --name-only "$sha" >"$new"; then
+  if ! gp_git_clean --git-dir="$(gp_source_mirror_dir)" ls-tree -r -z --name-only "$sha" >"$new"; then
     rm -f "$old" "$new"
     return 1
   fi
-  while IFS= read -r path || [[ -n "$path" ]]; do
+  while IFS= read -r -d '' path || [[ -n "$path" ]]; do
     [[ -n "$path" ]] || continue
     case "$path" in
       uploads|uploads/*|node_modules|node_modules/*|.git|.git/*|settings.local) continue ;;
       ..|../*|*/..|*/../*) continue ;;
     esac
-    if grep -Fxq -- "$path" "$new"; then
+    if grep -Fzxq -- "$path" "$new"; then
       continue
     fi
     dest="${APP_PATH}/${path}"
@@ -1302,19 +1303,27 @@ gp_deploy_verified_tree() {
       log "Error: could not create ${parent}."
       break
     fi
-    if [[ -L "$dest" ]]; then
-      rm -f "$dest"
-    fi
     if [[ -d "${stage}/${rel}" && ! -L "${stage}/${rel}" ]]; then
       if ! mkdir -p "$dest"; then
         copy_failed=1
         log "Error: could not create ${dest}."
         break
       fi
-    elif ! cp -P "${stage}/${rel}" "$dest"; then
-      copy_failed=1
-      log "Error: could not copy ${rel}."
-      break
+    else
+      # A directory, fifo, or other non-file would make cp copy into it and
+      # still exit 0. Only a regular file or a symlink may be replaced.
+      if [[ -L "$dest" ]]; then
+        rm -f "$dest"
+      elif [[ -e "$dest" && ! -f "$dest" ]]; then
+        copy_failed=1
+        log "Error: refusing to deploy ${rel}: destination exists and is not a regular file or symlink."
+        break
+      fi
+      if ! cp -P "${stage}/${rel}" "$dest"; then
+        copy_failed=1
+        log "Error: could not copy ${rel}."
+        break
+      fi
     fi
   done < "$list"
   rm -f "$list"

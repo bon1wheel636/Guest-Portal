@@ -115,15 +115,16 @@ var_net="dhcp"
 var_os_template=""
 var_rootfs_storage="local-lvm"
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
-# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a commit
-# SHA in GUEST_PORTAL_BOOTSTRAP_REF until that tag exists.
+# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a full
+# 40-character commit SHA. Branch names such as main are refused.
 gp_bootstrap_ref() {
   local ref="${GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0}"
-  if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ || "$ref" == *..* || "$ref" == -* ]]; then
-    msg_error "Refusing bootstrap ref."
-    exit 1
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s' "$ref"
+    return 0
   fi
-  printf '%s' "$ref"
+  msg_error "Refusing bootstrap ref. Use a 40-character commit SHA or a vX.Y.Z tag."
+  exit 1
 }
 var_bootstrap_ref="$(gp_bootstrap_ref)"
 var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/${var_bootstrap_ref}"
