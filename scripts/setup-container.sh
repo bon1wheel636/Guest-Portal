@@ -32,7 +32,19 @@ msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 DRY_RUN=false
 UPDATE_MODE=false
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
-var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/main"
+# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a full
+# 40-character commit SHA. Branch names such as main are refused.
+gp_bootstrap_ref() {
+  local ref="${GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0}"
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  msg_error "Refusing bootstrap ref. Use a 40-character commit SHA or a vX.Y.Z tag."
+  exit 1
+}
+var_bootstrap_ref="$(gp_bootstrap_ref)"
+var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/${var_bootstrap_ref}"
 var_app_dir="/opt/guest-portal"
 var_app_user="guestportal"
 var_app_group="guestportal"
@@ -73,10 +85,88 @@ prompt_yes_no() {
   [[ "${answer,,}" == "y" ]]
 }
 
-install_updateguest_command() {
-  if [[ -f "${var_app_dir}/scripts/updateguest.sh" ]]; then
-    install -m 755 "${var_app_dir}/scripts/updateguest.sh" /usr/local/bin/updateguest
+# A root-owned command that the service user cannot rewrite.
+gp_installed_command_trusted() {
+  local path="/usr/local/bin/updateguest"
+  local owner mode
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  owner="$(stat -c '%u' "$path" 2>/dev/null || echo 1)"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || echo 666)"
+  [[ "$owner" == "0" && $((8#$mode & 022)) -eq 0 ]]
+}
+
+# True when file's SHA-256 is the hash MANIFEST.md records for relpath.
+gp_manifest_blob_ok() {
+  local file="$1"
+  local relpath="$2"
+  local manifest="$3"
+  local line expect got needle
+  [[ -f "$file" && ! -L "$file" && -f "$manifest" && ! -L "$manifest" ]] || return 1
+  needle="$(printf '| `%s` |' "$relpath")"
+  line="$(grep -F -- "$needle" "$manifest" | head -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+  expect="$(printf '%s\n' "$line" | sed -n 's/.*`\([0-9a-f]\{64\}\)`.*/\1/p')"
+  [[ "$expect" =~ ^[0-9a-f]{64}$ ]] || return 1
+  got="$(sha256sum "$file" | awk 'NR==1 { print $1 }')"
+  [[ "$got" == "$expect" ]]
+}
+
+# Download one MANIFEST-listed file into a new directory under the root-owned
+# state dir. Refuse a path that already exists. Never use a fixed name in /tmp.
+# The caller passes a repo-relative path such as scripts/updateguest.sh.
+gp_root_download() {
+  local relpath="$1"
+  local name stage dest manifest
+  name="$(basename "$relpath")"
+  if [[ "$relpath" == *..* || "$name" == -* || "$name" != *.* ]]; then
+    msg_error "Refusing download: ${relpath}"
+    return 1
   fi
+  if [[ -L /var/lib/guest-portal ]]; then
+    msg_error "Refusing download: /var/lib/guest-portal is a symlink"
+    return 1
+  fi
+  install -d -o root -g root -m 0700 /var/lib/guest-portal
+  stage="$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)"
+  dest="${stage}/${name}"
+  manifest="${stage}/MANIFEST.md"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    msg_error "Refusing download: ${dest} already exists"
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! curl -fsSL "${var_repo_raw}/${relpath}" -o "$dest"; then
+    msg_error "Download failed: ${var_repo_raw}/${relpath}"
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! curl -fsSL "${var_repo_raw}/MANIFEST.md" -o "$manifest"; then
+    msg_error "Download failed: ${var_repo_raw}/MANIFEST.md"
+    rm -rf "$stage"
+    return 1
+  fi
+  if ! gp_manifest_blob_ok "$dest" "$relpath" "$manifest"; then
+    msg_error "Refusing ${relpath}: SHA-256 does not match MANIFEST.md at ${var_bootstrap_ref}"
+    rm -rf "$stage"
+    return 1
+  fi
+  chmod 755 "$dest"
+  printf '%s' "$dest"
+}
+
+install_updateguest_command() {
+  local first="${1:-}"
+  local flag="" staged
+  if [[ "$first" == "first" ]]; then
+    flag="--record-source"
+  fi
+  if gp_installed_command_trusted; then
+    /usr/local/bin/updateguest --install-admin $flag
+    return 0
+  fi
+  staged="$(gp_root_download "scripts/updateguest.sh")" || return 1
+  install -o root -g root -m 755 "$staged" /usr/local/bin/updateguest
+  /usr/local/bin/updateguest --install-admin $flag
 }
 
 run_as_app_user() {
@@ -89,12 +179,18 @@ ensure_git_safe_directory() {
 }
 
 bootstrap_required_scripts() {
-  local script
+  local script staged dest
   mkdir -p "${var_app_dir}/scripts"
   for script in setup-prompts.sh updateguest.sh; do
-    if [[ ! -f "${var_app_dir}/scripts/${script}" ]]; then
+    dest="${var_app_dir}/scripts/${script}"
+    if [[ -L "$dest" ]]; then
+      msg_error "Refusing to download ${script}: ${dest} is a symlink"
+      return 1
+    fi
+    if [[ ! -f "$dest" ]]; then
       msg_info "Downloading ${script}"
-      curl -fsSL "${var_repo_raw}/scripts/${script}" -o "${var_app_dir}/scripts/${script}"
+      staged="$(gp_root_download "scripts/${script}")" || return 1
+      cp -P "$staged" "$dest"
       msg_ok "Downloaded ${script}"
     fi
   done
@@ -102,21 +198,9 @@ bootstrap_required_scripts() {
   chown -R "${var_app_user}:${var_app_group}" "${var_app_dir}/scripts"
 }
 
-install_updateguest_from_path() {
-  local source_path="$1"
-  install -m 755 "${source_path}" /usr/local/bin/updateguest
-}
-
 refresh_updateguest_command() {
-  if [[ -f "${var_app_dir}/scripts/updateguest.sh" ]] && grep -q 'run_as_app_user' "${var_app_dir}/scripts/updateguest.sh" 2>/dev/null; then
-    install_updateguest_from_path "${var_app_dir}/scripts/updateguest.sh"
-    return 0
-  fi
-
-  msg_info "Refreshing updateguest command"
-  curl -fsSL "${var_repo_raw}/scripts/updateguest.sh" -o /tmp/guest-portal-updateguest.sh
-  install_updateguest_from_path /tmp/guest-portal-updateguest.sh
-  msg_ok "updateguest command refreshed"
+  local first_setup="${1:-}"
+  install_updateguest_command "$first_setup"
 }
 
 discard_installer_script_changes() {
@@ -145,7 +229,8 @@ refresh_repository_checkout() {
     if ! run_as_app_user "cd '${var_app_dir}' && git pull --ff-only"; then
       echo -e "${INFO}${YW}Local checkout changes blocked git pull. Restoring tracked files and retrying.${CL}"
       run_as_app_user "cd '${var_app_dir}' && git checkout -- ." || true
-      run_as_app_user "cd '${var_app_dir}' && git clean -fd -e uploads" || true
+      # Keep settings.local. It is the untracked file of live install values.
+      run_as_app_user "cd '${var_app_dir}' && git clean -fd -e uploads -e settings.local" || true
       discard_installer_script_changes
       if ! run_as_app_user "cd '${var_app_dir}' && git pull --ff-only"; then
         msg_error "Could not git pull in ${var_app_dir}; downloading required helper scripts instead."
@@ -167,7 +252,7 @@ install_node_dependencies() {
   mkdir -p "${var_app_dir}/uploads/backgrounds"
   chown -R "${var_app_user}:${var_app_group}" "${var_app_dir}" /etc/guest-portal
   bootstrap_required_scripts
-  refresh_updateguest_command
+  refresh_updateguest_command first
   msg_ok "Installed Node.js dependencies"
 }
 
@@ -176,12 +261,8 @@ load_setup_prompts() {
   gp_app_user="$var_app_user"
   gp_app_group="$var_app_group"
   gp_repo="$var_repo"
-  bootstrap_required_scripts
-  local prompts_file="${var_app_dir}/scripts/setup-prompts.sh"
-  if [[ ! -f "$prompts_file" ]]; then
-    msg_error "Missing setup prompts helper: ${prompts_file}"
-    exit 1
-  fi
+  local prompts_file
+  prompts_file="$(gp_root_download "scripts/setup-prompts.sh")" || exit 1
   # shellcheck source=/dev/null
   source "$prompts_file"
 }

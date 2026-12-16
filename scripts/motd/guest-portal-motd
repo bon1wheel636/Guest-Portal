@@ -1,0 +1,217 @@
+#!/bin/sh
+# guest-portal-managed-command
+# Guest Portal login note.
+#
+# Interactive root shells only. No network. No hostnames, addresses, ports,
+# tokens, or secrets. Any failure prints nothing.
+#
+# pam_motd executes this file. That is not an interactive shell, so the file
+# exits without printing. /etc/profile.d/guest-portal-motd.sh sources it and
+# calls guest_portal_motd for an interactive root shell.
+#
+# shellcheck shell=sh disable=SC3043
+
+# Root login shells ignore caller-supplied path overrides.
+guest_portal_motd_is_root() {
+  if [ -n "${EUID:-}" ]; then
+    [ "$EUID" -eq 0 ]
+    return
+  fi
+  [ "$(id -u 2>/dev/null || printf '%s' 1)" -eq 0 ]
+}
+
+guest_portal_motd_cache_file() {
+  if guest_portal_motd_is_root; then
+    printf '%s' /var/cache/guest-portal/update-check
+    return 0
+  fi
+  if [ -n "${GUEST_PORTAL_UPDATE_CACHE:-}" ]; then
+    printf '%s' "$GUEST_PORTAL_UPDATE_CACHE"
+    return 0
+  fi
+  printf '%s' /var/cache/guest-portal/update-check
+}
+
+# Print a raw settings value. Never evaluate it.
+guest_portal_motd_read_raw() {
+  _gp_key="$1"
+  _gp_file="$2"
+  _gp_line=""
+  _gp_val=""
+  if [ ! -f "$_gp_file" ]; then
+    return 1
+  fi
+  _gp_line=$(grep -E "^[[:space:]]*${_gp_key}=" "$_gp_file" 2>/dev/null | tail -n 1 || true)
+  if [ -z "$_gp_line" ]; then
+    return 1
+  fi
+  _gp_val=${_gp_line#*=}
+  _gp_val=$(printf '%s' "$_gp_val" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^"//; s/"$//; s/^'\''//; s/'\''$//')
+  # Match the characters literally. They must not be expanded.
+  # shellcheck disable=SC2016
+  case "$_gp_val" in
+    *'$('*|*'`'*) return 1 ;;
+  esac
+  printf '%s' "$_gp_val"
+}
+
+guest_portal_motd_settings_file() {
+  if ! guest_portal_motd_is_root && [ -n "${GUEST_PORTAL_SETTINGS:-}" ]; then
+    if [ -f "$GUEST_PORTAL_SETTINGS" ] && [ ! -L "$GUEST_PORTAL_SETTINGS" ]; then
+      printf '%s' "$GUEST_PORTAL_SETTINGS"
+      return 0
+    fi
+    return 1
+  fi
+  if guest_portal_motd_is_root; then
+    _gp_candidate=/var/lib/guest-portal/settings.local
+    if [ -f "$_gp_candidate" ] && [ ! -L "$_gp_candidate" ]; then
+      _gp_owner=$(stat -c '%u' "$_gp_candidate" 2>/dev/null || printf '%s' 1)
+      _gp_mode=$(stat -c '%a' "$_gp_candidate" 2>/dev/null || printf '%s' 666)
+      _gp_other=${_gp_mode#"${_gp_mode%?}"}
+      _gp_rest=${_gp_mode%?}
+      _gp_group=${_gp_rest#"${_gp_rest%?}"}
+      case "${_gp_group}${_gp_other}" in
+        *2*|*3*|*6*|*7*) _gp_owner=1 ;;
+      esac
+      if [ "$_gp_owner" = 0 ]; then
+        printf '%s' "$_gp_candidate"
+        return 0
+      fi
+    fi
+    return 1
+  fi
+  for _gp_candidate in /var/lib/guest-portal/settings.local /opt/guest-portal/settings.local /root/guest-portal/settings.local; do
+    if [ -f "$_gp_candidate" ] && [ ! -L "$_gp_candidate" ]; then
+      printf '%s' "$_gp_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+guest_portal_motd_opted_out() {
+  _gp_choice=$(guest_portal_motd_read_raw GUEST_PORTAL_MOTD "$1" 2>/dev/null || true)
+  case "$_gp_choice" in
+    0|false|no|off|FALSE|NO|OFF) return 0 ;;
+  esac
+  return 1
+}
+
+guest_portal_motd_install_dir() {
+  _gp_dir=""
+  _gp_settings=""
+  if _gp_settings=$(guest_portal_motd_settings_file 2>/dev/null); then
+    _gp_dir=$(guest_portal_motd_read_raw GUEST_PORTAL_DIR "$_gp_settings" 2>/dev/null || true)
+  fi
+  case "$_gp_dir" in
+    /*)
+      case "$_gp_dir" in
+        *..*) _gp_dir="" ;;
+        *[!A-Za-z0-9._/-]*) _gp_dir="" ;;
+      esac
+      ;;
+    *) _gp_dir="" ;;
+  esac
+  if [ -z "$_gp_dir" ]; then
+    _gp_dir=/opt/guest-portal
+  fi
+  printf '%s' "$_gp_dir"
+}
+
+guest_portal_motd_version() {
+  _gp_ver=""
+  if [ -f "$1/package.json" ]; then
+    _gp_ver=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "$1/package.json" 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -z "$_gp_ver" ]; then
+    _gp_ver=unknown
+  fi
+  printf '%s' "$_gp_ver"
+}
+
+guest_portal_motd_service() {
+  _gp_state=""
+  if command -v systemctl >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      _gp_state=$(timeout 1 systemctl is-active guest-portal 2>/dev/null || true)
+    else
+      _gp_state=$(systemctl is-active guest-portal 2>/dev/null || true)
+    fi
+  fi
+  case "$_gp_state" in
+    active|inactive|failed|activating|deactivating) ;;
+    *) _gp_state=unknown ;;
+  esac
+  printf '%s' "$_gp_state"
+}
+
+guest_portal_motd_age() {
+  _gp_seconds="$1"
+  if [ "$_gp_seconds" -lt 60 ]; then
+    printf '%ss' "$_gp_seconds"
+  elif [ "$_gp_seconds" -lt 3600 ]; then
+    printf '%sm' $((_gp_seconds / 60))
+  elif [ "$_gp_seconds" -lt 86400 ]; then
+    printf '%sh' $((_gp_seconds / 3600))
+  else
+    printf '%sd' $((_gp_seconds / 86400))
+  fi
+}
+
+guest_portal_motd_update_line() {
+  _gp_cache=$(guest_portal_motd_cache_file)
+  _gp_state=unknown
+  _gp_epoch=""
+  _gp_line=""
+  if [ -f "$_gp_cache" ]; then
+    _gp_line=$(grep -E '^state=(yes|no|unknown)$' "$_gp_cache" 2>/dev/null | tail -n 1 || true)
+    _gp_state=${_gp_line#state=}
+    _gp_line=$(grep -E '^checked_epoch=[0-9]+$' "$_gp_cache" 2>/dev/null | tail -n 1 || true)
+    _gp_epoch=${_gp_line#checked_epoch=}
+  fi
+  case "$_gp_state" in
+    yes|no|unknown) ;;
+    *) _gp_state=unknown ;;
+  esac
+  case "$_gp_epoch" in
+    ''|*[!0-9]*)
+      printf '%s' "$_gp_state"
+      return 0
+      ;;
+  esac
+  _gp_now=$(date +%s 2>/dev/null || printf '%s' 0)
+  _gp_age=$((_gp_now - _gp_epoch))
+  if [ "$_gp_age" -lt 0 ]; then
+    _gp_age=0
+  fi
+  printf '%s (checked %s ago)' "$_gp_state" "$(guest_portal_motd_age "$_gp_age")"
+}
+
+guest_portal_motd_body() {
+  _gp_settings=""
+  if _gp_settings=$(guest_portal_motd_settings_file 2>/dev/null); then
+    if guest_portal_motd_opted_out "$_gp_settings"; then
+      return 0
+    fi
+  fi
+  _gp_dir=$(guest_portal_motd_install_dir)
+  printf '%s\n' "Guest Portal $(guest_portal_motd_version "$_gp_dir")"
+  printf '%s\n' "Service: $(guest_portal_motd_service)"
+  printf '%s\n' "Update available: $(guest_portal_motd_update_line)"
+  # These three commands are real updateguest subcommands.
+  printf '%s\n' "Commands: updateguest update, updateguest status, updateguest help"
+}
+
+guest_portal_motd() {
+  _gp_text=$(guest_portal_motd_body 2>/dev/null || true)
+  if [ -n "$_gp_text" ]; then
+    printf '%s\n' "$_gp_text"
+  fi
+  return 0
+}
+
+# Executed by pam or by hand: not an interactive login. Print nothing.
+if [ "${GUEST_PORTAL_MOTD_SOURCED:-}" != 1 ]; then
+  exit 0
+fi

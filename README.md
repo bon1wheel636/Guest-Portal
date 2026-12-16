@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.3.2-blue.svg)](https://github.com/bon1wheel636/guest-portal/releases/tag/v1.3.2)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -148,6 +148,12 @@ ADMIN_USER=admin ADMIN_PASS='<password>' bash test-suite.sh
 
 This tests registration, token-authenticated uploads, admin authentication, session management, admin features, and more. Without `ADMIN_PASS`, admin mutation tests are skipped and unauthenticated admin rejection is still tested.
 
+The admin command and login message are covered without a running server:
+
+```bash
+bash scripts/test-admin-cli.sh
+```
+
 ---
 
 ## 🔑 Admin Password Setup
@@ -176,6 +182,53 @@ This interactive script prompts for admin credentials and creates the configurat
 
 ### Option 3: First-Run Web Setup
 If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form where you can create the admin account directly in the browser.
+
+## Admin commands
+
+Inside the container, `updateguest` is the admin command. It is installed at `/usr/local/bin/updateguest` and works from any directory. With no arguments, in a terminal, it opens the existing maintenance menu. Without root it prints a short message and re-runs the same arguments through sudo.
+
+```bash
+updateguest
+updateguest help
+updateguest --help
+updateguest --version
+updateguest status
+updateguest update -y
+updateguest update --dry-run
+updateguest update --no-restart
+updateguest admin clear -y
+updateguest repair -y
+updateguest restart -y
+updateguest uninstall -y
+updateguest set-source 'https://github.com/example/guest-portal.git' 'main'
+```
+
+`update`, `status`, `admin`, `repair`, `restart`, `uninstall`, `set-source`, `version`, and `help` are the subcommands. Flags after a subcommand are passed through unchanged. `--dry-run`, `--no-restart`, and `-y` / `--yes` still mean what they meant before. Guest photos and `/etc/guest-portal` are not removed by an update. `uninstall` removes only the admin command and the login message.
+
+The install directory is `GUEST_PORTAL_DIR` in `/var/lib/guest-portal/settings.local`. That file is not committed. Root owns it, mode `0644`, and it is not group- or other-writable. Root does not read or chmod a `settings.local` inside the checkout. An old checkout copy is migrated once if it is a regular file with safe contents. A symlink is ignored. The command does not follow a symlink to the state file or to its directory. If the value is missing or not a safe absolute path, the command uses `/opt/guest-portal`. Copy `settings.local.example` when you want to start the file by hand. Install and update create it when it is missing and do not overwrite values already there. A root run ignores `GUEST_PORTAL_SETTINGS`, `GUEST_PORTAL_DEFAULT_DIR`, and `GUEST_PORTAL_UPDATE_CACHE`.
+
+Install and update refresh `/usr/local/bin/updateguest` and the login message from a root-owned mirror, never from the checkout. The service user owns the checkout and its `.git` (it can even turn `.git` into a gitfile), so root does not trust the working tree, `.git`, git HEAD, or the checkout's `remote.origin.url`. There is no checkout fallback: when `.git` exists (file or directory) the mirror is used, and otherwise nothing is installed. The install source is recorded in `/var/lib/guest-portal/source.conf`, which is `root:root`, mode `0600`, outside `/etc/guest-portal`, and never part of any `chown -R`. The URL must be `https://` and the host must be on the allowlist (default `github.com`; extra hosts in `/var/lib/guest-portal/source-hosts` are added, and `github.com` stays allowed). Path segments of `..` are refused. Absolute paths, `file://`, query strings, fragments, and shell metacharacters are refused. The service user cannot delete or replace it. Setup records the checkout's origin URL and branch there once, at first setup only (`--install-admin --record-source`, passed only by the first install). On an existing install a missing record is never re-created: `updateguest --install-admin` and `updateguest update` refuse until you run `updateguest set-source <url> <branch>` as root. 1.3.2 never wrote `/etc/guest-portal/source.conf`. If that file exists, the service user wrote it: it is never read or adopted, root commands warn that it is ignored, and `updateguest set-source` removes it. Root fetches only the recorded URL, once per update, into `/var/lib/guest-portal/source.git`, and installs blobs of the commit that matches `git ls-remote` of that URL. `ls-remote` and every root git call run from `/` under `env -i` with only `PATH`, `HOME`, and `LANG`, so no checkout `insteadOf` or `http.proxy`, no `GIT_*` or proxy variables, and no system or global git config apply. Checkout `core.sshCommand`, `core.fsmonitor`, and hooks are not run. A local commit that was not pushed is not installed. `set-source` accepts only an `https://` URL whose host is on the allowlist. A host or branch cannot start with `-`. `set-source` stores `origin/main` as `main` only when a remote named `origin` exists. A prefix of any other remote that exists in the checkout is refused, so pass the bare branch name. If the record is missing, or the checkout origin differs from it, the update is refused: the service still restarts, but the command exits non-zero and does not print `Update complete.` Network git calls are limited to 30 seconds. The command is installed as `root:root` mode `0755`. A same-named file that is not a Guest Portal file is left alone. A command named `update` is not installed. A failed refresh is a warning and the service still restarts.
+
+A container that is still on the 1.3.1 `updateguest` command does not install the login message or `settings.local` on the first `updateguest -y`. That old command performs the update itself. After it finishes, run `sudo updateguest --install-admin` once, but only after `sudo updateguest set-source <url> <branch>`. Until a source is recorded, `updateguest -y` and `--install-admin` both refuse and install nothing. See the 1.3.2 to 1.4.0 upgrade steps in DEPLOY.md.
+
+## Login message
+
+An interactive root shell prints a short note:
+
+- the app version from `package.json`
+- `guest-portal` service state from a local `systemctl is-active` check
+- whether an update is available: `yes`, `no`, or `unknown`, plus how old that answer is
+- the `updateguest update`, `updateguest status`, and `updateguest help` commands
+
+Login does not contact the network. `updateguest status` and `updateguest update` refresh a cache file, and the note reads only that file. If the cache is missing, the note says `unknown`. The note does not print hostnames, addresses, ports, tokens, or secrets. If anything fails, it prints nothing.
+
+The note is installed at `/etc/update-motd.d/90-guest-portal` and `/etc/profile.d/guest-portal-motd.sh`, both `root:root`. The profile snippet is what prints. It runs only for an interactive root **login** shell, the kind that reads `/etc/profile`. A non-login shell does not print it. That includes `bash -c`, a plain `su`, and `pct exec`. Use `pct enter` or an SSH login when you want to see it. Install and update refresh both files. `updateguest uninstall` removes them.
+
+Hide it by setting this in `settings.local`:
+
+```bash
+GUEST_PORTAL_MOTD=0
+```
 
 ---
 

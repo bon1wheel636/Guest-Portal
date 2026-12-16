@@ -255,10 +255,10 @@ The menu needs a terminal. Use `pct enter <ctid>` and then `updateguest`.
 
 `updateguest update` will:
 
-1. `git pull --ff-only` in `/opt/guest-portal` as the `guestportal` service user
+1. Deploy the recorded commit from the root-owned mirror into `/opt/guest-portal` (not `git pull` through the checkout)
 2. Run `npm install` as `guestportal`
 3. Ensure upload directories and ownership are correct
-4. Refresh the `updateguest` command itself
+4. Refresh the `updateguest` command and the login message
 5. Restart the `guest-portal` service
 
 If you see `detected dubious ownership` when running `updateguest` as root on an older script, upgrade `updateguest` from the latest repo or run:
@@ -272,11 +272,41 @@ If `updateguest` stops with `Your local changes to the following files would be 
 
 ```bash
 su -s /bin/bash -c 'cd /opt/guest-portal && git checkout -- package-lock.json && git pull --ff-only && npm install && git checkout -- package-lock.json' guestportal
-install -m 755 /opt/guest-portal/scripts/updateguest.sh /usr/local/bin/updateguest
 systemctl restart guest-portal
 ```
 
+Do not run the checkout's `updateguest.sh`, or any other file in the checkout, as root. The service user owns that tree. Refresh the command only by running the root-owned `/usr/local/bin/updateguest` after `set-source`, or let the next `updateguest update -y` deploy it from the mirror.
+
 Current `updateguest` does this itself. The commands above are for a container still running the older script, which retried the pull without restoring `package-lock.json`.
+
+Root installs `updateguest` and the login message from the recorded source in `/var/lib/guest-portal/source.conf` (root-owned, mode `0600`, outside `/etc/guest-portal`), fetched into `/var/lib/guest-portal/source.git`, and never from the checkout. The URL must be `https://` with a host on the allowlist. The default allowlist is `github.com`. Add other hosts, one per line, in the root-owned file `/var/lib/guest-portal/source-hosts` (mode `0600`). That file adds hosts. `github.com` stays allowed, so you do not need to repeat it. Absolute paths, `file://`, `ssh://`, query strings, fragments, and shell metacharacters are refused. Setup records the checkout origin once, at first setup, by reading `remote.origin.url` from the git directory (not `git remote get-url`, which applies `insteadOf`). If that file is missing on an existing install, `updateguest update` and `updateguest --install-admin` refuse and `updateguest update` exits non-zero. Run `sudo updateguest set-source 'https://github.com/example/guest-portal.git' 'main'`. A file at `/etc/guest-portal/source.conf` is never adopted. 1.3.2 never wrote it, so if it exists the service user created it. Root commands warn that it is ignored, and `set-source` removes it.
+
+### Upgrade from 1.3.2 to 1.4.0
+
+`<CTID>` is the Guest Portal container id on the Proxmox host. Before `updateguest -y`, read the origin URL and the upstream branch as root. Do not use `runuser` and do not use `git branch --show-current` (it is empty on a detached HEAD, and it names the local branch rather than the upstream). This snippet refuses a detached HEAD, reads the literal `remote.origin.url`, and strips the remote from the upstream ref only when that remote exists. Single-quote both values when you pass them to `set-source`.
+
+```bash
+pct exec <CTID> -- bash -c 'cd / && git -c safe.directory=/opt/guest-portal -c protocol.file.allow=never -c protocol.ext.allow=never -c core.hooksPath=/dev/null --git-dir=/opt/guest-portal/.git symbolic-ref --short HEAD'
+```
+
+If that prints `HEAD` or exits non-zero, the checkout is detached. Check out a branch and stop. Otherwise, still on the Proxmox host:
+
+```bash
+pct exec <CTID> -- bash -c 'cd / && git -c safe.directory=/opt/guest-portal -c protocol.file.allow=never --git-dir=/opt/guest-portal/.git config --local --get remote.origin.url; git -c safe.directory=/opt/guest-portal --git-dir=/opt/guest-portal/.git config --local --get branch.main.merge'
+```
+
+`branch.main.merge` prints `refs/heads/main`. The branch you record is the part after `refs/heads/`. Use the real branch name if it is not `main`.
+
+Steps 1–8 run as root inside the container. From the Proxmox host, run `pct enter <CTID>`, then run each command at that shell. Do not prefix them with `pct exec`.
+
+1. Update the code with the 1.3.2 command, which still works for this step: `updateguest -y`
+2. The very next root command records the single-quoted URL and bare branch: `updateguest set-source '<that URL>' '<that branch>'`. The URL must be `https://` and its host must be `github.com`, unless you have added the host to `/var/lib/guest-portal/source-hosts`. Adding a host there does not remove `github.com`. Do not run any other root command between these two. Do not run `--install-admin` before this step.
+3. Install the new command and login message: `updateguest --install-admin`
+4. Run the update again: `updateguest update -y`. This deploys the recorded tree from the root-owned mirror. It does not `git pull` as `guestportal`.
+5. Verify the record is `root:root` mode `0600`: `stat -c '%U:%G %a' /var/lib/guest-portal/source.conf` prints `root:root 600`. The `branch=` line is the bare name (`main`), not `origin/main`.
+6. Verify settings moved: `stat -c '%U:%G %a' /var/lib/guest-portal/settings.local` prints `root:root 644`. A `settings.local` left in `/opt/guest-portal` is not trusted. If it is a symlink, it is ignored and not followed.
+7. Verify the legacy file is gone: `ls /etc/guest-portal/source.conf` should fail. If that file was present, `set-source` removed it. Do not put it back.
+8. Verify the service is active: `systemctl is-active guest-portal` prints `active`.
 
 Use `setup.sh --update` when you also need to rewrite the systemd service, fix `/etc/guest-portal` ownership, or change the NAS upload path with prompts. Use `updateguest` for routine code updates from the LXC console.
 
@@ -337,7 +367,11 @@ See [BACKUP.md](BACKUP.md) for config backup, restore, and NAS permission checks
 | Path | Description |
 |------|-------------|
 | `/opt/guest-portal/` | Application code |
-| `/usr/local/bin/updateguest` | In-container maintenance menu and update command |
+| `/usr/local/bin/updateguest` | Admin command: maintenance menu, update, and status |
+| `/var/lib/guest-portal/settings.local` | Root-owned install directory and login-message opt-out (`GUEST_PORTAL_MOTD=0`). A copy in the checkout is migrated once and then ignored. |
+| `/etc/update-motd.d/90-guest-portal` | Login note script (quiet unless an interactive root shell sources it) |
+| `/etc/profile.d/guest-portal-motd.sh` | Shows the login note for interactive root shells |
+| `/var/cache/guest-portal/update-check` | Cached update answer (`yes`, `no`, or `unknown`) and when it was checked |
 | `/etc/guest-portal/config.json` | Admin credentials, upload path, settings |
 | `/etc/guest-portal/storage.json` | Rooms and guest data |
 | `/etc/guest-portal/sessions.json` | Active session codes |

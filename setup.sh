@@ -115,7 +115,19 @@ var_net="dhcp"
 var_os_template=""
 var_rootfs_storage="local-lvm"
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
-var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/main"
+# Pin bootstrap downloads. v1.4.0 is the release tag. Override with a full
+# 40-character commit SHA. Branch names such as main are refused.
+gp_bootstrap_ref() {
+  local ref="${GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0}"
+  if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  msg_error "Refusing bootstrap ref. Use a 40-character commit SHA or a vX.Y.Z tag."
+  exit 1
+}
+var_bootstrap_ref="$(gp_bootstrap_ref)"
+var_repo_raw="https://raw.githubusercontent.com/bon1wheel636/guest-portal/${var_bootstrap_ref}"
 var_app_dir="/opt/guest-portal"
 var_app_user="guestportal"
 var_app_group="guestportal"
@@ -123,11 +135,57 @@ var_unprivileged=1
 
 install_updateguest_command() {
   local target_ct="$1"
+  # Only the first install passes "first". That is the one time the checkout
+  # origin is recorded as the install source.
+  local admin_flag=""
+  if [[ "${2:-}" == "first" ]]; then
+    admin_flag="--record-source"
+  fi
+  # --install-admin refreshes updateguest and the login message, and refuses
+  # to overwrite a same-named file that is not ours. Older checkouts only
+  # have the plain install.
+  # Never execute the checkout copy. Use the root-owned command, or a
+  # download into a new directory under /var/lib/guest-portal.
   pct exec "$target_ct" -- bash -c "
-    if [ -f '${var_app_dir}/scripts/updateguest.sh' ]; then
-      install -m 755 '${var_app_dir}/scripts/updateguest.sh' /usr/local/bin/updateguest
+    set -e
+    installed=/usr/local/bin/updateguest
+    if [ -f \"\$installed\" ] && [ ! -L \"\$installed\" ]; then
+      owner=\$(stat -c %u \"\$installed\")
+      mode=\$(stat -c %a \"\$installed\")
+      if [ \"\$owner\" = 0 ] && [ \$((8#\$mode & 022)) -eq 0 ]; then
+        \"\$installed\" --install-admin ${admin_flag}
+        exit 0
+      fi
     fi
-  " >/dev/null 2>&1
+    if [ -L /var/lib/guest-portal ]; then
+      echo 'Refusing bootstrap: /var/lib/guest-portal is a symlink' >&2
+      exit 1
+    fi
+    install -d -o root -g root -m 0700 /var/lib/guest-portal
+    stage=\$(mktemp -d /var/lib/guest-portal/bootstrap.XXXXXX)
+    dest=\"\$stage/updateguest.sh\"
+    manifest=\"\$stage/MANIFEST.md\"
+    if [ -e \"\$dest\" ]; then
+      echo 'Refusing bootstrap: download path already exists' >&2
+      exit 1
+    fi
+    if ! curl -fsSL '${var_repo_raw}/scripts/updateguest.sh' -o \"\$dest\"; then
+      echo 'Download failed: ${var_repo_raw}/scripts/updateguest.sh' >&2
+      exit 1
+    fi
+    if ! curl -fsSL '${var_repo_raw}/MANIFEST.md' -o \"\$manifest\"; then
+      echo 'Download failed: ${var_repo_raw}/MANIFEST.md' >&2
+      exit 1
+    fi
+    expect=\$(awk -F'\`' '\$2 == \"scripts/updateguest.sh\" { print \$4; exit }' \"\$manifest\")
+    got=\$(sha256sum \"\$dest\" | awk 'NR==1 { print \$1 }')
+    if [ -z \"\$expect\" ] || [ \"\$got\" != \"\$expect\" ]; then
+      echo 'Refusing scripts/updateguest.sh: SHA-256 does not match MANIFEST.md at ${var_bootstrap_ref}' >&2
+      exit 1
+    fi
+    install -o root -g root -m 755 \"\$dest\" /usr/local/bin/updateguest
+    /usr/local/bin/updateguest --install-admin ${admin_flag}
+  "
 }
 
 resolve_script_dir() {
@@ -620,7 +678,7 @@ pct exec "$CT_ID" -- bash -c "
   mkdir -p '${var_app_dir}/uploads/backgrounds'
   chown -R '${var_app_user}:${var_app_group}' '${var_app_dir}' /etc/guest-portal
 " >/dev/null 2>&1
-install_updateguest_command "$CT_ID"
+install_updateguest_command "$CT_ID" first
 msg_ok "Installed Node.js dependencies"
 
 # ─── Guest Room Configuration ───────────────────────────────────────────────
