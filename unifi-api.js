@@ -46,6 +46,34 @@ function tlsRequestOptions({ tlsInsecure, tlsFingerprint }) {
   return { rejectUnauthorized: true, pinned: '' };
 }
 
+function readControllerFingerprint(consoleUrl) {
+  const origin = normalizeConsoleUrl(consoleUrl);
+  if (!origin) return Promise.reject(new Error('UniFi console URL is required'));
+  const target = new URL(origin);
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || 443,
+      path: '/',
+      method: 'GET',
+      rejectUnauthorized: false,
+      agent: false
+    }, (res) => {
+      res.resume();
+      const cert = res.socket.getPeerCertificate();
+      const fingerprint = cert && cert.fingerprint256 ? normalizeFingerprint(cert.fingerprint256) : '';
+      if (!fingerprint) {
+        reject(new Error('UniFi controller did not present a certificate fingerprint'));
+        return;
+      }
+      resolve(fingerprint);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 function normalizeMac(value) {
   if (typeof value !== 'string') return null;
   const compact = value.trim().toLowerCase().replace(/[^0-9a-f]/g, '');
@@ -380,6 +408,7 @@ module.exports = {
   normalizeSiteId,
   normalizeApiKey,
   normalizeFingerprint,
+  readControllerFingerprint,
   fingerprintsMatch,
   minutesUntil,
   tlsRequestOptions,

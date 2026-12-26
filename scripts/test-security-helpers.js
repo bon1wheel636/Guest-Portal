@@ -68,7 +68,15 @@ function main() {
     '::ffff:0:7f00:1',
     '[::ffff:0:7f00:1]',
     '64:ff9b::7f00:1',
-    '[64:ff9b::7f00:1]'
+    '[64:ff9b::7f00:1]',
+    '2002:7f00:1::',
+    '[2002:7f00:1::]',
+    '2002:a9fe:a9fe::',
+    '[2002:a9fe:a9fe::]',
+    '64:ff9b:1:7f00:0:100::',
+    '[64:ff9b:1:7f00:0:100::]',
+    '0:0:0:0:ffff:0:7f00:1',
+    '2001:0:0:0:0:0:80ff:fffe'
   ];
   for (const host of blockedHosts) {
     assert.strictEqual(hostnameLooksBlocked(host), true, host);
@@ -93,6 +101,8 @@ function main() {
 
   const headers = securityHeaders({ secure: true });
   assert.ok(headers['Content-Security-Policy'].includes("default-src 'self'"));
+  assert.ok(headers['Content-Security-Policy'].includes("script-src 'self'"));
+  assert.ok(!headers['Content-Security-Policy'].includes("script-src 'self' 'unsafe-inline'"));
   assert.ok(headers['Strict-Transport-Security']);
   assert.ok(!securityHeaders({ secure: false })['Strict-Transport-Security']);
 

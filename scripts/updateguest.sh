@@ -25,6 +25,7 @@ CONFIG_DIR="${CONFIG_DIR:-/etc/guest-portal}"
 DRY_RUN=false
 NO_RESTART=false
 ASSUME_YES=false
+TRUSTED_PROXY_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -48,6 +49,8 @@ Commands:
 Update options:
   --dry-run      Show planned steps without making changes
   --no-restart   Do not restart the service
+  --trusted-proxy <ip/cidr>
+                 Set trustedProxy when an upgraded config has not set it
   -y, --yes      Skip the confirmation prompt
 
 Admin:
@@ -81,6 +84,8 @@ Usage: updateguest update [options]
 Options:
   --dry-run      Show planned steps without making changes
   --no-restart   Update code and dependencies but do not restart the service
+  --trusted-proxy <ip/cidr>
+                 Set trustedProxy when an upgraded config has not set it
   -y, --yes      Skip confirmation prompt
   -h, --help     Show this help
 EOF
@@ -219,6 +224,17 @@ gp_read_package_version() {
   ver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "${dir}/package.json" | head -n 1 || true)"
   [[ -n "$ver" ]] || return 1
   printf '%s' "$ver"
+}
+
+gp_warn_legacy_listen_host() {
+  local config="/etc/guest-portal/config.json"
+  [[ -f "$config" ]] || return 0
+  if node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c && typeof c.listenHost==="string" && c.listenHost.trim() ? 0 : 1)' "$config"; then
+    return 0
+  fi
+  log "This upgraded install has no listenHost, so Guest Portal is still listening on every interface."
+  log "Set listenHost in /etc/guest-portal/config.json to the portal address (example 192.0.2.10), set trustedProxy to the reverse proxy address, then restart guest-portal."
+  log "Allow TCP 3000 only from the reverse proxy. Example: ufw allow from 192.0.2.8 to any port 3000 proto tcp"
 }
 
 gp_print_version() {
@@ -449,7 +465,7 @@ gp_secure_config_permissions() {
   mkdir -p "${CONFIG_DIR}"
   chmod 700 "${CONFIG_DIR}" 2>/dev/null || true
   local name
-  for name in config.json storage.json sessions.json guest-tokens.json admin-sessions.json setup-token cookie-secret .smbcredentials; do
+  for name in config.json storage.json sessions.json guest-tokens.json admin-sessions.json login-failures.json setup-token cookie-secret .smbcredentials; do
     if [[ -f "${CONFIG_DIR}/${name}" && ! -L "${CONFIG_DIR}/${name}" ]]; then
       chmod 600 "${CONFIG_DIR}/${name}" 2>/dev/null || true
     fi
@@ -1497,6 +1513,171 @@ reset_action_flags() {
   DRY_RUN=false
   NO_RESTART=false
   ASSUME_YES=false
+  TRUSTED_PROXY_ARG=""
+}
+
+# Accept one or more IPv4/IPv6 addresses or CIDRs. Reject catch-alls and
+# prefixes shorter than /8 (IPv4) or /16 (IPv6). Prints the normalized list.
+gp_normalize_trusted_proxy() {
+  local raw="$1"
+  TRUSTED_PROXY_RAW="$raw" node -e '
+    const net = require("net");
+    const raw = String(process.env.TRUSTED_PROXY_RAW || "");
+    const parts = raw.split(",").map(part => part.trim()).filter(Boolean);
+    if (!parts.length) {
+      process.stderr.write("Enter at least one proxy address or CIDR.\n");
+      process.exit(1);
+    }
+    function expandIpv6(address) {
+      const halves = address.split("::");
+      if (halves.length > 2) return null;
+      const head = halves[0] ? halves[0].split(":") : [];
+      const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+      if (head.some(part => !/^[0-9a-f]{1,4}$/i.test(part)) || tail.some(part => !/^[0-9a-f]{1,4}$/i.test(part))) return null;
+      const missing = 8 - head.length - tail.length;
+      if (halves.length === 1 && missing !== 0) return null;
+      if (halves.length === 2 && missing < 0) return null;
+      const words = (halves.length === 2 ? [...head, ...Array(missing).fill("0"), ...tail] : head).map(part => parseInt(part, 16));
+      return words.length === 8 ? words : null;
+    }
+    function mappedCatchAll(address, prefix) {
+      const words = expandIpv6(address.toLowerCase());
+      if (!words || prefix > 96) return false;
+      const masked = words.slice();
+      let bits = prefix;
+      for (let i = 0; i < 8; i++) {
+        if (bits >= 16) { bits -= 16; continue; }
+        if (bits <= 0) { masked[i] = 0; continue; }
+        masked[i] = masked[i] & (0xffff << (16 - bits));
+        bits = 0;
+      }
+      return masked[0] === 0 && masked[1] === 0 && masked[2] === 0 && masked[3] === 0 && masked[4] === 0 && masked[5] === 0xffff && masked[6] === 0 && masked[7] === 0;
+    }
+    const normalized = [];
+    for (const part of parts) {
+      const slash = part.lastIndexOf("/");
+      const address = slash === -1 ? part : part.slice(0, slash);
+      const prefixText = slash === -1 ? "" : part.slice(slash + 1);
+      const family = net.isIP(address);
+      if (!family) {
+        process.stderr.write("Not an IPv4 or IPv6 address or CIDR: " + part + "\n");
+        process.exit(1);
+      }
+      if (slash === -1) {
+        normalized.push(address);
+        continue;
+      }
+      if (!/^[0-9]+$/.test(prefixText)) {
+        process.stderr.write("CIDR prefix must be a number: " + part + "\n");
+        process.exit(1);
+      }
+      const prefix = Number(prefixText);
+      const max = family === 4 ? 32 : 128;
+      const min = family === 4 ? 8 : 16;
+      if (prefix < 0 || prefix > max) {
+        process.stderr.write("CIDR prefix is out of range: " + part + "\n");
+        process.exit(1);
+      }
+      if (prefix < min) {
+        process.stderr.write("Refusing a catch-all or too-short prefix: " + part + "\n");
+        process.exit(1);
+      }
+      if (family === 6 && mappedCatchAll(address, prefix)) {
+        process.stderr.write("Refusing a catch-all or too-short prefix: " + part + "\n");
+        process.exit(1);
+      }
+      normalized.push(address + "/" + prefix);
+    }
+    process.stdout.write(normalized.join(","));
+  '
+}
+
+gp_trusted_proxy_is_set() {
+  local path
+  path="$(config_file)"
+  [[ -f "$path" ]] || return 1
+  CONFIG_FILE="$path" node -e '
+    const fs = require("fs");
+    const config = JSON.parse(fs.readFileSync(process.env.CONFIG_FILE, "utf8"));
+    const value = config && typeof config.trustedProxy === "string" ? config.trustedProxy.trim() : "";
+    process.exit(value ? 0 : 1);
+  '
+}
+
+gp_save_trusted_proxy() {
+  local value="$1"
+  local path json
+  path="$(config_file)"
+  if [[ -L "$path" || -L "${CONFIG_DIR}" ]]; then
+    log "Refusing to write ${path}: the path or its parent is a symlink."
+    return 1
+  fi
+  json="$(CONFIG_FILE="$path" TRUSTED_PROXY="$value" node -e '
+    const fs = require("fs");
+    const path = process.env.CONFIG_FILE;
+    const st = fs.lstatSync(path);
+    if (st.isSymbolicLink()) process.exit(2);
+    const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const config = JSON.parse(fs.readFileSync(fd, "utf8"));
+    fs.closeSync(fd);
+    config.trustedProxy = process.env.TRUSTED_PROXY;
+    process.stdout.write(JSON.stringify(config, null, 2) + "\n");
+  ')" || return 1
+  printf '%s' "$json" | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
+}
+
+gp_warn_trusted_proxy_loopback() {
+  log "trustedProxy is not set, so Guest Portal trusts only loopback."
+  log "Behind a reverse proxy on another host, admin access from the LAN may be locked out because every client looks like the proxy, rate limits apply to the proxy as one client, and Secure cookies or HTTPS detection may break."
+  log "Set it later with: updateguest update --trusted-proxy <ip/cidr>"
+  log "Or set trustedProxy in /etc/guest-portal/config.json to the proxy address or CIDR, then restart guest-portal."
+}
+
+gp_configure_trusted_proxy() {
+  if gp_trusted_proxy_is_set; then
+    return 0
+  fi
+  if [[ ! -f "$(config_file)" ]]; then
+    return 0
+  fi
+
+  local normalized=""
+  if [[ -n "${TRUSTED_PROXY_ARG}" ]]; then
+    if ! normalized="$(gp_normalize_trusted_proxy "$TRUSTED_PROXY_ARG")"; then
+      log "Error: --trusted-proxy was refused."
+      return 1
+    fi
+    gp_save_trusted_proxy "$normalized"
+    log "Saved trustedProxy ${normalized}."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "Dry run: trustedProxy is not set. An update would ask for the reverse proxy address, or keep loopback-only."
+    return 0
+  fi
+
+  if [[ "$ASSUME_YES" == "true" || ! -t 0 || ! -t 1 ]]; then
+    gp_warn_trusted_proxy_loopback
+    return 0
+  fi
+
+  log "A reverse proxy on another host must be listed in trustedProxy so the client IP and HTTPS detection work."
+  log "Enter the proxy IP or CIDR. Separate more than one with commas. Leave empty or type skip to keep loopback-only."
+  local answer=""
+  while true; do
+    read -r -p "trustedProxy: " answer || answer=""
+    if [[ -z "${answer// }" || "${answer,,}" == "skip" ]]; then
+      gp_warn_trusted_proxy_loopback
+      return 0
+    fi
+    if normalized="$(gp_normalize_trusted_proxy "$answer")"; then
+      gp_save_trusted_proxy "$normalized"
+      log "Saved trustedProxy ${normalized}. Restart guest-portal if this update does not restart it."
+      return 0
+    fi
+    log "That value was refused. Use an IPv4 or IPv6 address or CIDR, not a catch-all."
+  done
 }
 
 confirm_action() {
@@ -1635,8 +1816,8 @@ prompt_new_admin_account() {
   while true; do
     read -r -s -p "New password: " password
     printf '\n'
-    if [[ "${#password}" -lt 8 ]]; then
-      log "Password must be at least 8 characters."
+    if [[ "${#password}" -lt 12 ]]; then
+      log "Password must be at least 12 characters."
       continue
     fi
     read -r -s -p "Confirm password: " confirm
@@ -1682,6 +1863,15 @@ run_update() {
     case "$1" in
       --dry-run) DRY_RUN=true; shift ;;
       --no-restart) NO_RESTART=true; shift ;;
+      --trusted-proxy)
+        if [[ -z "${2:-}" ]]; then
+          log "Error: --trusted-proxy needs an IP or CIDR."
+          update_usage
+          return 1
+        fi
+        TRUSTED_PROXY_ARG="$2"
+        shift 2
+        ;;
       -y|--yes) ASSUME_YES=true; shift ;;
       -h|--help) update_usage; return 0 ;;
       *)
@@ -1749,6 +1939,13 @@ run_update() {
   fi
   fi
 
+  if [[ "$skip_code_update" -eq 0 ]]; then
+    if ! gp_configure_trusted_proxy; then
+      log "Error: trustedProxy was not saved."
+      return 1
+    fi
+  fi
+
   if [[ "$NO_RESTART" != "true" ]]; then
     run_step "Restarting ${SERVICE_NAME} service..." systemctl restart "${SERVICE_NAME}"
   fi
@@ -1776,6 +1973,7 @@ run_update() {
     return 1
   fi
   log "Update complete."
+  gp_warn_legacy_listen_host
   if systemctl is-active --quiet "${SERVICE_NAME}"; then
     log "Service status: active"
     return 0
@@ -1883,7 +2081,7 @@ run_admin() {
     if [[ -n "$current" ]]; then
       log "Admin user: ${current}"
     fi
-    log "A sign-in lockout clears when the service restarts, or after 10 minutes."
+    log "A sign-in lockout is stored in /etc/guest-portal/login-failures.json and clears after 10 minutes."
     log "UniFi settings, rooms, and guest visits stay in place."
     log ""
     log "  1) Set a new username and password"

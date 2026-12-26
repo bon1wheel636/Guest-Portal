@@ -132,21 +132,39 @@ function requestPathname(req) {
   }
 }
 
+const PORTAL_COOKIES = new Set([
+  'adminsession',
+  'unificlient',
+  'gpdash',
+  'guesttoken'
+]);
+
+const PORTAL_HEADERS = new Set([
+  'x-admin-ui',
+  'x-guest-token',
+  'authorization',
+  'cookie'
+]);
+
+function cookieName(part) {
+  const separator = part.indexOf('=');
+  const name = (separator === -1 ? part : part.slice(0, separator)).trim().toLowerCase();
+  return name;
+}
+
 function copyRequestHeaders(req, targetHost) {
   const headers = {};
   for (const [key, value] of Object.entries(req.headers)) {
-    if (HOP_BY_HOP.has(key.toLowerCase())) continue;
-    if (key.toLowerCase() === 'cookie') {
-      headers[key] = String(value)
-        .split(';')
-        .map(part => part.trim())
-        .filter(part => part && !part.startsWith(`${COOKIE_NAME}=`))
-        .join('; ');
-      if (!headers[key]) delete headers[key];
-      continue;
-    }
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP.has(lower) || PORTAL_HEADERS.has(lower)) continue;
     headers[key] = value;
   }
+  const cookie = req.headers.cookie || req.headers.Cookie || '';
+  const kept = String(cookie)
+    .split(';')
+    .map(part => part.trim())
+    .filter(part => part && !PORTAL_COOKIES.has(cookieName(part)));
+  if (kept.length) headers.cookie = kept.join('; ');
   headers.host = targetHost;
   return headers;
 }
@@ -311,6 +329,7 @@ module.exports = {
   kioskSearch,
   classifyDashboardPath,
   looksLikeDashboardTraffic,
+  copyRequestHeaders,
   handleDashboardRequest,
   handleDashboardUpgrade
 };

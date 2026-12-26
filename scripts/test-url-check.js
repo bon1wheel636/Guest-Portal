@@ -84,7 +84,12 @@ async function main() {
     'http://[febf::1]/dash',
     'http://[::7f00:1]/dash',
     'http://[::ffff:0:7f00:1]/dash',
-    'http://[64:ff9b::7f00:1]/dash'
+    'http://[64:ff9b::7f00:1]/dash',
+    'http://[2002:7f00:1::]/dash',
+    'http://[2002:a9fe:a9fe::]/dash',
+    'http://[64:ff9b:1:7f00:0:100::]/dash',
+    'http://[0:0:0:0:ffff:0:7f00:1]/dash',
+    'http://[2001:0:0:0:0:0:80ff:fffe]/dash'
   ];
   for (const rawUrl of bypasses) {
     const result = await assertUrlAllowed(rawUrl, new Set([new URL(rawUrl).origin]));

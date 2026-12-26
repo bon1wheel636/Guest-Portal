@@ -2902,19 +2902,20 @@ test_index_hero_markup() {
 section "8. STATIC FILES"
 
 test_index_html() {
-    local response
+    local response script
     response=$(curl -s "$BASE_URL/")
+    script=$(curl -s "$BASE_URL/index.js")
     if [[ "$response" == *"Guest Portal"* ]]; then
         pass "Index page loads"
     else
         fail "Index page loads" "HTML content" "Empty or error"
     fi
-    if [[ "$response" == *"unifiGuest"* && "$response" == *"browserHandoff"* && "$response" == *"openBrowserLink"* ]]; then
+    if [[ "$script" == *"unifiGuest"* && "$response" == *"browserHandoff"* && "$script" == *"openBrowserLink"* ]]; then
         pass "Index page keeps the UniFi guest redirect for later authorization"
     else
         fail "Index page keeps the UniFi guest redirect for later authorization" "unifiGuest + browserHandoff" "Missing handoff script"
     fi
-    if [[ "$response" == *"Already registered?"* && "$response" == *"/guest/resume"* ]]; then
+    if [[ "$response" == *"Already registered?"* && "$script" == *"/guest/resume"* ]]; then
         pass "Index page includes Already registered recovery"
     else
         fail "Index page includes Already registered recovery" "Already registered + /guest/resume" "Missing recover UI"
@@ -2969,7 +2970,7 @@ test_unifi_browser_handoff() {
     fi
 
     local landing
-    landing=$(curl -s "$BASE_URL/")
+    landing=$(curl -s "$BASE_URL/index.js")
     if [[ "$landing" == *"continueCodeFromPage"* && "$landing" == *"pendingContinueCode"* ]]; then
         pass "Registration page claims a visit from ?c="
     else
@@ -3135,7 +3136,9 @@ test_admin_html() {
 test_welcome_html() {
     local response
     response=$(curl -s "$BASE_URL/welcome.html")
-    if [[ "$response" == *"smartHomeLink"* && "$response" == *'target="_blank"'* && "$response" == *"/guest/home"* ]]; then
+    local welcome_script
+    welcome_script=$(curl -s "$BASE_URL/welcome.js")
+    if [[ "$response" == *"smartHomeLink"* && "$response" == *'target="_blank"'* && "$welcome_script" == *"/guest/home"* ]]; then
         pass "Welcome hub opens Smart Home on the portal hostname"
     else
         fail "Welcome hub opens Smart Home on the portal hostname" "smartHomeLink target=_blank /guest/home" "Missing portal dashboard link"
@@ -3162,7 +3165,9 @@ test_photo_html() {
         fail "Photo gallery page loads" "HTML with gallery nav" "Empty or error"
         return
     fi
-    if [[ "$response" == *"galleryEventTabs"* && "$response" == *"guest-event-tab"* && "$response" == *"Move to event"* && "$response" == *"No event (remove tag)"* ]]; then
+    local photo_script
+    photo_script=$(curl -s "$BASE_URL/photo.js")
+    if [[ "$response" == *"galleryEventTabs"* && "$photo_script" == *"guest-event-tab"* && "$photo_script" == *"Move to event"* && "$photo_script" == *"No event (remove tag)"* ]]; then
         pass "Photo gallery includes labeled event tabs and move controls"
     else
         fail "Photo gallery includes labeled event tabs and move controls" "galleryEventTabs + guest-event-tab + Move to event + No event (remove tag)" "Missing markup"
@@ -3472,7 +3477,8 @@ for html_path in sys.argv[2:]:
 PY
 
     local failed=0
-    for script in "$tmp_dir"/*.js; do
+    local script
+    for script in frontend/*.js; do
         if ! node --check "$script" >/dev/null 2>&1; then
             failed=1
             fail "Frontend inline script syntax" "Valid JavaScript" "$script failed node --check"
@@ -3560,6 +3566,20 @@ NODE
         fail "Verified UniFi landing cookie allows registration and handoff" "token + continueCode, no MAC" "$registered | $land"
     fi
 
+    local claim_one claim_two
+    claim_one=$(curl -s -o /tmp/gp-handoff-one.txt -w "%{http_code}" -X POST "$BASE_URL/guest/link-device" \
+        -H "Content-Type: application/json" \
+        -d "{\"code\":\"$continue_code\"}")
+    claim_two=$(curl -s -o /tmp/gp-handoff-two.txt -w "%{http_code}" -X POST "$BASE_URL/guest/link-device" \
+        -H "Content-Type: application/json" \
+        -d "{\"code\":\"$continue_code\"}")
+    if [[ "$claim_one" == "200" && "$claim_two" == "404" ]]; then
+        pass "Browser handoff code is single-use after the real browser claims it"
+    else
+        fail "Browser handoff code is single-use after the real browser claims it" "200 then 404" "first=$claim_one second=$claim_two"
+    fi
+    rm -f /tmp/gp-handoff-one.txt /tmp/gp-handoff-two.txt
+
     local resumed
     resumed=$(curl -s -b "$jar" -X POST "$BASE_URL/guest/resume" \
         -H "Content-Type: application/json" \
@@ -3640,10 +3660,45 @@ NODE
 test_security_hardening_suite() {
     local headers
     headers=$(curl -s -D - -o /dev/null "$BASE_URL/health")
-    if echo "$headers" | grep -qi 'content-security-policy:' && echo "$headers" | grep -qi 'x-content-type-options:.*nosniff'; then
+    if echo "$headers" | grep -qi 'content-security-policy:' && echo "$headers" | grep -qi 'x-content-type-options:.*nosniff' && echo "$headers" | grep -q "script-src 'self'" && ! echo "$headers" | grep -q "script-src 'self' 'unsafe-inline'"; then
         pass "Node sends CSP and nosniff headers"
     else
         fail "Node sends CSP and nosniff headers" "CSP + nosniff" "$headers"
+    fi
+
+    local cookie_reg
+    cookie_reg=$(curl -s -D - -o /dev/null -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Cookie Guest","room":"Room 1","stayDays":1}')
+    if echo "$cookie_reg" | grep -qi 'set-cookie:.*guestToken=.*HttpOnly' && echo "$cookie_reg" | grep -qi 'set-cookie:.*guestToken=.*SameSite=Lax'; then
+        pass "Registration sets an HttpOnly guest cookie"
+    else
+        fail "Registration sets an HttpOnly guest cookie" "Set-Cookie guestToken HttpOnly SameSite=Lax" "$cookie_reg"
+    fi
+
+    local rate_before rate_after rate_skip
+    rate_before=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: not-a-real-token" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    rate_after=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: not-a-real-token" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    if [[ -n "$rate_before" && -n "$rate_after" && "$rate_after" -lt "$rate_before" ]]; then
+        pass "An invalid guest token still counts against the rate limit"
+    else
+        fail "An invalid guest token still counts against the rate limit" "remaining decreases" "before=$rate_before after=$rate_after"
+    fi
+    if [[ -n "${GUEST_TOKEN:-}" ]]; then
+        rate_skip=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: $GUEST_TOKEN" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+        if [[ -z "$rate_skip" ]]; then
+            pass "A validated guest token skips the dashboard rate limit"
+        else
+            fail "A validated guest token skips the dashboard rate limit" "no remaining header" "remaining=$rate_skip"
+        fi
+    fi
+
+    local fake_token_status
+    fake_token_status=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/guest/uploads" -H "X-Guest-Token: not-a-real-token")
+    if [[ "$fake_token_status" == "401" ]]; then
+        pass "A present but invalid guest token is rejected"
+    else
+        fail "A present but invalid guest token is rejected" "401" "$fake_token_status"
     fi
 
     local cors
@@ -3742,6 +3797,16 @@ test_security_hardening_suite() {
         pass "HTTP Basic Auth uses the admin sign-in lockout"
     else
         fail "HTTP Basic Auth uses the admin sign-in lockout" "429 after repeated failures" "$lock_codes"
+    fi
+
+    local lock_mode=""
+    if [[ -f /etc/guest-portal/login-failures.json ]]; then
+        lock_mode=$(stat -c '%a' /etc/guest-portal/login-failures.json)
+    fi
+    if [[ "$lock_mode" == "600" ]]; then
+        pass "Admin lockout state is stored with mode 0600"
+    else
+        fail "Admin lockout state is stored with mode 0600" "600" "mode=$lock_mode"
     fi
 }
 

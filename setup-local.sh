@@ -38,8 +38,8 @@ while true; do
         echo "Password cannot be empty. Try again."
         continue
     fi
-    if [ "${#ADMIN_PASS}" -lt 8 ]; then
-        echo "Password must be at least 8 characters. Try again."
+    if [ "${#ADMIN_PASS}" -lt 12 ]; then
+        echo "Password must be at least 12 characters. Try again."
         continue
     fi
     read -r -sp "Confirm password: " ADMIN_PASS_CONFIRM

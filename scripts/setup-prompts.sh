@@ -346,8 +346,8 @@ gp_prompt_admin_password() {
   while true; do
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
-    if [[ ${#ADMIN_PASS} -lt 8 ]]; then
-      echo -e "${TAB}${RD}Password must be at least 8 characters. Try again.${CL}"
+    if [[ ${#ADMIN_PASS} -lt 12 ]]; then
+      echo -e "${TAB}${RD}Password must be at least 12 characters. Try again.${CL}"
       continue
     fi
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
@@ -598,11 +598,18 @@ gp_write_setup_config_files() {
         var fs = require('fs');
         var path = '${gp_config_dir}/config.json';
         var config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : {};
+        var created = !fs.existsSync(path);
         config.adminUser = process.env.ADMIN_USER;
         config.adminHash = process.env.ADMIN_HASH;
         if (config.uploadDir === undefined) config.uploadDir = '';
         if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
         if (!config.adminSessionTimeoutMinutes) config.adminSessionTimeoutMinutes = 15;
+        if (created) {
+          config.listenHost = '127.0.0.1';
+          config.trustedProxy = 'loopback';
+          config.requireVerifiedUnifiClient = true;
+          config.unifiTlsInsecure = false;
+        }
         fs.writeFileSync(path, JSON.stringify(config, null, 2));
       "
       ;;
@@ -611,11 +618,18 @@ gp_write_setup_config_files() {
         var fs = require('fs');
         var path = '${gp_config_dir}/config.json';
         var config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : {};
+        var created = !fs.existsSync(path);
         config.adminUser = 'admin';
         config.adminHash = '<bcrypt_hash_placeholder>';
         if (config.uploadDir === undefined) config.uploadDir = '';
         if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
         if (!config.adminSessionTimeoutMinutes) config.adminSessionTimeoutMinutes = 15;
+        if (created) {
+          config.listenHost = '127.0.0.1';
+          config.trustedProxy = 'loopback';
+          config.requireVerifiedUnifiClient = true;
+          config.unifiTlsInsecure = false;
+        }
         fs.writeFileSync(path, JSON.stringify(config, null, 2));
       "
       ;;
@@ -629,7 +643,11 @@ gp_write_setup_config_files() {
             adminHash: '<bcrypt_hash_placeholder>',
             uploadDir: '',
             sessionExpirationMinutes: 10,
-            adminSessionTimeoutMinutes: 15
+            adminSessionTimeoutMinutes: 15,
+            listenHost: '127.0.0.1',
+            trustedProxy: 'loopback',
+            requireVerifiedUnifiClient: true,
+            unifiTlsInsecure: false
           }, null, 2));
         }
       "
@@ -644,7 +662,11 @@ gp_write_setup_config_files() {
             adminHash: '<bcrypt_hash_placeholder>',
             uploadDir: '',
             sessionExpirationMinutes: 10,
-            adminSessionTimeoutMinutes: 15
+            adminSessionTimeoutMinutes: 15,
+            listenHost: '127.0.0.1',
+            trustedProxy: 'loopback',
+            requireVerifiedUnifiClient: true,
+            unifiTlsInsecure: false
           }, null, 2));
         }
       "

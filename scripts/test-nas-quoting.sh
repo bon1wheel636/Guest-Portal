@@ -41,6 +41,57 @@ else
   fail "plain NAS mount path is accepted"
 fi
 
+if nas_value_is_safe "/mnt/nas/guest photos"; then
+  fail "NAS mount path with a space is rejected"
+else
+  pass "NAS mount path with a space is rejected"
+fi
+
+if nas_value_is_safe "/mnt/nas/guest#photos"; then
+  fail "NAS mount path with an fstab comment marker is rejected"
+else
+  pass "NAS mount path with an fstab comment marker is rejected"
+fi
+
+eval "$(sed -n '/^smb_password_is_safe()/,/^}/p' "$SETUP")"
+if smb_password_is_safe $'secret\npassword=evil'; then
+  fail "SMB password with a newline is rejected"
+else
+  pass "SMB password with a newline is rejected"
+fi
+
+CONTAINER="$ROOT/scripts/setup-container.sh"
+# The grep pattern is the old interpolated form, not a shell expansion.
+# shellcheck disable=SC2016
+if grep -n 'su -s /bin/sh -c "test -w' "$CONTAINER" || grep -n 'echo "${nas_ip}' "$CONTAINER"; then
+  fail "setup-container.sh still interpolates NAS values into su -c or fstab"
+else
+  pass "setup-container.sh does not interpolate NAS values into su -c or fstab"
+fi
+if grep -q 'nas_value_is_safe' "$CONTAINER" && grep -q 'smb_password_is_safe' "$CONTAINER"; then
+  pass "setup-container.sh reuses the NAS safety checks"
+else
+  fail "setup-container.sh reuses the NAS safety checks"
+fi
+if grep -Fq 'printf '"'"'%s:%s %s nfs' "$CONTAINER" && grep -Fq "printf '//%s/%s %s cifs" "$CONTAINER"; then
+  pass "setup-container.sh writes fstab with printf arguments"
+else
+  fail "setup-container.sh writes fstab with printf arguments"
+fi
+
+eval "$(sed -n '/^nas_value_is_safe()/,/^}/p' "$CONTAINER")"
+eval "$(sed -n '/^smb_password_is_safe()/,/^}/p' "$CONTAINER")"
+if nas_value_is_safe "/mnt/nas/guest photos" || nas_value_is_safe "/mnt/nas/guest#photos" || nas_value_is_safe $'/mnt/nas/guest\nid'; then
+  fail "setup-container.sh rejects spaces, fstab markers, and control characters"
+else
+  pass "setup-container.sh rejects spaces, fstab markers, and control characters"
+fi
+if smb_password_is_safe $'secret\npassword=evil'; then
+  fail "setup-container.sh rejects an SMB password with a newline"
+else
+  pass "setup-container.sh rejects an SMB password with a newline"
+fi
+
 if nas_value_is_safe $'/mnt/nas/guest-photos\nid evil'; then
   fail "NAS mount path with a newline is rejected"
 else

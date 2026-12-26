@@ -20,6 +20,7 @@ const SECRET_FILE_NAMES = [
   'sessions.json',
   'guest-tokens.json',
   'admin-sessions.json',
+  'login-failures.json',
   'setup-token',
   'cookie-secret',
   '.smbcredentials'
@@ -113,6 +114,19 @@ function ipv4FromMapped(host) {
   // NAT64 well-known prefix 64:ff9b::/96.
   if (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0) {
     return ipv4FromHextets(g, h);
+  }
+  // NAT64 local-use prefix 64:ff9b:1::/48. RFC 6052 places the IPv4 address
+  // around the u octet: hextet 3, then the low byte of hextet 4 and hextet 5.
+  if (a === 0x64 && b === 0xff9b && c === 0x0001) {
+    return `${(d >> 8) & 255}.${d & 255}.${e & 255}.${(f >> 8) & 255}`;
+  }
+  // 6to4 2002::/16 embeds the IPv4 address in the next 32 bits.
+  if (a === 0x2002) {
+    return ipv4FromHextets(b, c);
+  }
+  // Teredo 2001:0000::/32 stores the client IPv4 in the last 32 bits, XOR 0xffffffff.
+  if (a === 0x2001 && b === 0) {
+    return ipv4FromHextets(g ^ 0xffff, h ^ 0xffff);
   }
   return '';
 }
@@ -310,7 +324,7 @@ function securityHeaders(req) {
       "default-src 'self'",
       "img-src 'self' data: blob:",
       "style-src 'self' 'unsafe-inline'",
-      "script-src 'self' 'unsafe-inline'",
+      "script-src 'self'",
       "connect-src 'self'",
       "frame-src 'self'",
       "object-src 'none'",

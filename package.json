@@ -16,6 +16,9 @@
     "smart-home"
   ],
   "license": "(PolyForm-Noncommercial-1.0.0 OR Commercial)",
+  "overrides": {
+    "minimatch": "11.0.27"
+  },
   "dependencies": {
     "archiver": "^8.0.0",
     "basic-auth": "^2.0.1",

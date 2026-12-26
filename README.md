@@ -27,7 +27,7 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
   - View & revoke session codes
 - 👥 Multiple guests per room support
 - 🖼️ Customizable landing page background with optional hero entry view
-- 🔐 Secure uploads directory with Basic Auth
+- 🔐 Admin panel uses a session login; scripts may still send HTTP Basic Auth
 - 💾 NAS storage support (NFS/SMB mount for guest photos)
 - 🧱 Proxmox LXC container deployment
 - 🧪 Comprehensive test suite
@@ -55,7 +55,7 @@ Download the tagged installer, verify the checksum, then run it in the **Proxmox
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
-echo "9bb72fd1de9239b4fdacc51210637e1e3b258bcfbc01f5b44ed399c64334ed8d  install.sh" | sha256sum -c -
+echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
 bash install.sh
 ```
 
@@ -74,7 +74,7 @@ Create a Debian 13 or 12 LXC (1 CPU, 512 MiB RAM, 4 GB disk), enter it as root, 
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/scripts/setup-container.sh
-echo "5f978f1ba1d6a4009a8d4b2d6091b8da2008719982ea16a7594ee718553d1313  setup-container.sh" | sha256sum -c -
+echo "c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa  setup-container.sh" | sha256sum -c -
 bash setup-container.sh
 ```
 
@@ -131,19 +131,20 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
 ## 🔐 Security
 
-- All admin API endpoints protected with bcrypt-authenticated HTTP Basic Auth
+- All admin API endpoints require the admin session cookie from the `/admin.html` sign-in form. HTTP Basic Auth remains available for scripts
 - Cryptographically secure token generation (`crypto.randomBytes`)
-- `/admin.html` uses browser HTTP Basic Auth only (no duplicate login form)
+- `/admin.html` uses a session login form. The session cookie is HttpOnly. Sign out clears that session
 - Rate limiting on all routes (200 req/min)
-- Node listens on `127.0.0.1` by default. Set `listenHost` when the reverse proxy is on another host, and set `trustedProxy` to that proxy address
+- Node listens on `127.0.0.1` by default. Set `listenHost` when the reverse proxy is on another host, and set `trustedProxy` to that proxy address. An upgraded config with no `listenHost` still listens on every interface and logs a warning until you set `listenHost` and allow TCP 3000 only from the reverse proxy
+- `trustedProxy` stays loopback-only unless it is set. On upgrade, `updateguest update` asks for the proxy IP or CIDR when the key is missing. Skip or a non-interactive run keeps loopback-only. Set it later with `updateguest update --trusted-proxy <ip/cidr>`
 - First-run admin setup requires the install token in `/etc/guest-portal/setup-token` unless the request is direct loopback on the box with no `Forwarded`, `X-Forwarded-*`, or `X-Real-IP` header
 - Input validation prevents XSS and path traversal attacks
-- Guest uploads require an active guest token in the `X-Guest-Token` header before files are accepted
+- Guest uploads require an active visit. The browser sends the HttpOnly `guestToken` cookie. API clients may send the same token in `X-Guest-Token`
 - When UniFi is configured, registration and resume require a controller-verified guest client whose listed IP matches the requester. Resume also requires the guest name. A device-link code still opens a visit on another phone
-- UniFi TLS pinning checks the certificate fingerprint before the API key is sent. A configured pin is used even when skip-verify is on
+- UniFi TLS pinning checks the certificate fingerprint before the API key is sent. A configured pin is used even when skip-verify is on. If an upgraded install still skips verification and has no pin, startup and Admin Settings warn that the API key would be sent over unverified TLS. Capture the controller fingerprint from Admin Settings before relying on that connection
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
-- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability. Dashboard URL checks decode IPv4-compatible, SIIT-mapped, and NAT64 addresses, then connect to the IP that was resolved and validated while keeping the original Host header and TLS server name
-- HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
+- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability. Dashboard URL checks decode IPv4-compatible, SIIT-mapped, NAT64, 6to4, and Teredo addresses, then connect to the IP that was resolved and validated while keeping the original Host header and TLS server name
+- HTTPS reverse proxies: Guest Portal trusts loopback unless `trustedProxy` lists the proxy address, and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
 - The reverse proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. See the reverse proxy note above
 - Session codes are one-time and time-limited
 - Guest tokens for persistent sessions with expiration dates

@@ -12,20 +12,24 @@ Choose one of the install paths below. **Git is not required on the Proxmox host
 
 Run this directly in the **Proxmox host shell**. It downloads the installer with `curl` and creates the Guest Portal LXC for you:
 
+Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads `setup.sh` from the same tag and refuses to run it unless the SHA-256 matches `MANIFEST.md`.
+
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
+bash install.sh
 ```
 
 Preview the plan without making changes:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --dry-run
+bash install.sh --dry-run
 ```
 
 Update an existing container from the host:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --update <ctid>
+bash install.sh --update <ctid>
 ```
 
 Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container.
@@ -58,13 +62,15 @@ pct enter <ctid>
 3. Run the in-container installer (installs `git`, clones the app, configures systemd):
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/scripts/setup-container.sh
+echo "c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa  setup-container.sh" | sha256sum -c -
+bash setup-container.sh
 ```
 
 Preview only:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)" -- --dry-run
+bash setup-container.sh --dry-run
 ```
 
 Refresh an existing in-container install from the portal console:
@@ -78,7 +84,7 @@ updateguest update -y
 or:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)" -- --update
+bash setup-container.sh --update
 ```
 
 Path B does **not** create a separate NGINX LXC. Point Nginx Proxy Manager or your own reverse proxy at the container IP on port `3000`. See [PROXY.md](PROXY.md).
@@ -206,7 +212,9 @@ If that command prints an error, fix that issue before rerunning the installer.
 Use the remote installer with `--update`:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --update <ctid>
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
+bash install.sh --update <ctid>
 ```
 
 Or, if you have a git checkout on the host:
@@ -356,7 +364,7 @@ See [BACKUP.md](BACKUP.md) for config backup, restore, and NAS permission checks
 - [ ] Run `ADMIN_USER=admin ADMIN_PASS='<password>' bash test-suite.sh` to validate all endpoints
 - [ ] Verify `systemctl status guest-portal` shows active
 - [ ] Confirm service restarts after `systemctl restart guest-portal`
-- [ ] Run remote installer dry-run: `bash -c "$(curl -fsSL .../install.sh)" -- --dry-run`
+- [ ] Download the tagged `install.sh`, check its SHA-256, then run `bash install.sh --dry-run`
 - [ ] Use `bash setup.sh --update <ctid>` for existing installs and confirm prompts before changes
 - [ ] Run `updateguest update --dry-run` inside the LXC, then `updateguest update -y` for routine code updates
 

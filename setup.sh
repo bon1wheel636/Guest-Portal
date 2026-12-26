@@ -44,6 +44,19 @@ nas_value_is_safe() {
   if [[ "$value" =~ [[:cntrl:]] ]]; then
     return 1
   fi
+  # fstab fields are whitespace-separated. Spaces, tabs, and # would split or comment the record.
+  if [[ "$value" == *[[:space:]]* || "$value" == *'#'* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+smb_password_is_safe() {
+  local value="$1"
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    return 1
+  fi
   return 0
 }
 
@@ -51,7 +64,7 @@ require_safe_nas_value() {
   local label="$1"
   local value="$2"
   if ! nas_value_is_safe "$value"; then
-    msg_error "${label} contains a newline or other control character."
+    msg_error "${label} contains a space, newline, control character, or fstab metacharacter."
     return 1
   fi
 }
@@ -65,7 +78,7 @@ usage() {
   echo "       bash setup.sh [--dry-run] [--update [ctid]]"
   echo ""
   echo "  On Proxmox, prefer install.sh so git is not required on the host:"
-  echo "    bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)\""
+  echo "    Download the tagged install.sh, verify its SHA-256, then run: bash install.sh"
   echo ""
   echo "  --dry-run       Show the selected plan and stop before making changes"
   echo "  --update [ctid] Update an existing Guest Portal LXC instead of creating a new one"
@@ -770,8 +783,8 @@ if [[ "$admin_choice" == "1" ]]; then
   while true; do
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
-    if [[ ${#ADMIN_PASS} -lt 8 ]]; then
-      echo -e "${TAB}${RD}Password must be at least 8 characters. Try again.${CL}"
+    if [[ ${#ADMIN_PASS} -lt 12 ]]; then
+      echo -e "${TAB}${RD}Password must be at least 12 characters. Try again.${CL}"
       continue
     fi
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
@@ -809,7 +822,7 @@ if [[ -n "$ADMIN_HASH" ]]; then
 
   pct exec "$CT_ID" -- bash -c "
     export USER_B64=$ADMIN_USER_B64 HASH_B64=$ADMIN_HASH_B64
-    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var c=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,\"utf8\")):{};c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=720;if(!c.listenHost)c.listenHost=\"127.0.0.1\";if(!c.trustedProxy)c.trustedProxy=\"loopback\";if(c.unifiTlsInsecure===undefined)c.unifiTlsInsecure=false;if(c.requireVerifiedUnifiClient===undefined)c.requireVerifiedUnifiClient=true;fs.writeFileSync(path,JSON.stringify(c,null,2),{mode:0o600})'
+    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var created=!fs.existsSync(path);var c=created?{}:JSON.parse(fs.readFileSync(path,\"utf8\"));c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=720;if(created){c.listenHost=\"127.0.0.1\";c.trustedProxy=\"loopback\";c.unifiTlsInsecure=false;c.requireVerifiedUnifiClient=true;}fs.writeFileSync(path,JSON.stringify(c,null,2),{mode:0o600})'
     rm -f /etc/guest-portal/setup-token
   "
 else
@@ -979,6 +992,9 @@ case "$storage_choice" in
       || ! require_safe_nas_value "SMB share name" "$smb_share" \
       || ! require_safe_nas_value "SMB username" "$smb_user" \
       || ! require_safe_nas_value "Mount point" "$nas_mount"; then
+      echo -e "${INFO}${YW}NAS values were not written. Configure the upload path later in the Admin panel.${CL}"
+    elif ! smb_password_is_safe "$smb_pass"; then
+      msg_error "SMB password contains a newline or other control character."
       echo -e "${INFO}${YW}NAS values were not written. Configure the upload path later in the Admin panel.${CL}"
     else
     msg_info "Installing CIFS client and mounting share"

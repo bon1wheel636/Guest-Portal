@@ -25,7 +25,8 @@ const {
   authorizeUnifiGuest,
   unauthorizeUnifiGuest,
   describeUnifiGuest,
-  normalizeFingerprint
+  normalizeFingerprint,
+  readControllerFingerprint
 } = require('./unifi-api');
 const {
   BCRYPT_COST,
@@ -79,6 +80,9 @@ const dbPath = '/etc/guest-portal/storage.json';
 const sessionFile = '/etc/guest-portal/sessions.json';
 const guestTokensFile = '/etc/guest-portal/guest-tokens.json';
 const adminSessionsFile = '/etc/guest-portal/admin-sessions.json';
+const loginFailuresFile = '/etc/guest-portal/login-failures.json';
+const GUEST_TOKEN_COOKIE = 'guestToken';
+const ADMIN_PASSWORD_MIN = 12;
 const MAX_GUEST_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024;
 const MAX_GUEST_UPLOAD_FILES = 10;
 const MAX_GUEST_NOTE_LENGTH = 5000;
@@ -103,6 +107,9 @@ if (config.unifiConsoleUrl && config.unifiTlsInsecure === undefined) {
 }
 if (config.unifiTlsInsecure === true) {
   console.warn('WARNING: UniFi TLS certificate verification is disabled (unifiTlsInsecure=true).');
+}
+if (unifiTlsWouldSendKeyUnverified()) {
+  console.warn('WARNING: UniFi API key would be sent over unverified TLS with no certificate pin. Capture and save the controller SHA-256 fingerprint in Admin Settings, or run the documented pin capture, before relying on this connection.');
 }
 const guestData = fs.existsSync(dbPath) ? JSON.parse(fs.readFileSync(dbPath, 'utf8')) : { rooms: [], guests: [], events: [], guestTypes: [], guestNotes: [] };
 let sessionCodes = fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, 'utf8')) : {};
@@ -372,7 +379,6 @@ function createBrowserHandoff(token, guest) {
   const code = crypto.randomBytes(16).toString('hex').toUpperCase();
   sessionCodes[code] = {
     type: 'device-link',
-    reuse: true,
     guestToken: token,
     guestId: guest.id,
     expires: Date.now() + getLinkCodeExpirationMs()
@@ -482,6 +488,10 @@ function unifiTlsInsecureEnabled() {
   // Upgrade path: older configs never stored the flag. Keep skip-verify so a
   // self-signed console still works until the host opts into verification.
   return Boolean(config.unifiConsoleUrl);
+}
+
+function unifiTlsWouldSendKeyUnverified() {
+  return Boolean(config.unifiConsoleUrl && config.unifiApiKey && unifiTlsInsecureEnabled() && !config.unifiTlsFingerprint);
 }
 
 function unifiConnection() {
@@ -1987,8 +1997,8 @@ const limiter = rateLimit({
     }
     const cookie = req.headers.cookie || '';
     const hasDashCookie = cookie.split(';').some(part => part.trim().startsWith(`${DASH_COOKIE_NAME}=`));
-    const hasGuestHeader = Boolean(req.get('X-Guest-Token'));
-    return (hasDashCookie || hasGuestHeader) && looksLikeDashboardTraffic(pathname);
+    const guest = getGuestSession(guestTokenFromRequest(req)).guest;
+    return (hasDashCookie || Boolean(guest)) && looksLikeDashboardTraffic(pathname);
   }
 });
 app.use(limiter);
@@ -2001,7 +2011,8 @@ function adminSessionMs() {
   }
   return 12 * 60 * 60 * 1000;
 }
-const loginFailures = new Map();
+const loginFailures = loadLoginFailures();
+const dummyAdminHash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), BCRYPT_COST);
 
 function clientAddress(req) {
   return req.ip || req.socket?.remoteAddress || 'unknown';
@@ -2058,7 +2069,7 @@ function clearAdminSessionCookie(res) {
 }
 
 function guestDashboardContext(req) {
-  const token = readCookie(req, DASH_COOKIE_NAME) || req.get?.('X-Guest-Token') || req.headers['x-guest-token'] || '';
+  const token = readCookie(req, DASH_COOKIE_NAME) || guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) return session;
   if (!getGuestPermissions(session.guest).smartHomeControls) {
@@ -2083,11 +2094,60 @@ function setDashCookie(res, req, token) {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+function loadLoginFailures() {
+  const failures = new Map();
+  try {
+    if (!fs.existsSync(loginFailuresFile)) return failures;
+    const raw = JSON.parse(fs.readFileSync(loginFailuresFile, 'utf8'));
+    const now = Date.now();
+    for (const [address, entry] of Object.entries(raw || {})) {
+      if (entry && Number(entry.resetAt) > now && Number(entry.count) > 0) {
+        failures.set(address, { count: Number(entry.count), resetAt: Number(entry.resetAt) });
+      }
+    }
+  } catch (err) {
+    console.error('Failed to read login lockout state:', err.message);
+  }
+  return failures;
+}
+
+function saveLoginFailures() {
+  const payload = {};
+  for (const [address, entry] of loginFailures.entries()) payload[address] = entry;
+  try {
+    fs.writeFileSync(loginFailuresFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    fs.chmodSync(loginFailuresFile, 0o600);
+  } catch (err) {
+    console.error('Failed to save login lockout state:', err.message);
+  }
+}
+
+function guestTokenFromRequest(req) {
+  const header = (req.get && req.get('X-Guest-Token')) || req.headers?.['x-guest-token'] || '';
+  if (header) return String(header).trim();
+  const bodyToken = req.body && typeof req.body.token === 'string' ? req.body.token.trim() : '';
+  if (bodyToken) return bodyToken;
+  return readCookie(req, GUEST_TOKEN_COOKIE);
+}
+
+function setGuestTokenCookie(res, req, token) {
+  const parts = [
+    `${GUEST_TOKEN_COOKIE}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=2592000'
+  ];
+  if (req.secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
 function tooManyLoginFailures(address) {
   const entry = loginFailures.get(address);
   if (!entry) return false;
   if (Date.now() > entry.resetAt) {
     loginFailures.delete(address);
+    saveLoginFailures();
     return false;
   }
   return entry.count >= 8;
@@ -2097,9 +2157,14 @@ function recordLoginFailure(address) {
   const current = loginFailures.get(address);
   if (!current || Date.now() > current.resetAt) {
     loginFailures.set(address, { count: 1, resetAt: Date.now() + 10 * 60 * 1000 });
-    return;
+  } else {
+    current.count += 1;
   }
-  current.count += 1;
+  saveLoginFailures();
+}
+
+function clearLoginFailures(address) {
+  if (loginFailures.delete(address)) saveLoginFailures();
 }
 
 // Session cookie or HTTP Basic. No WWW-Authenticate header, so the browser
@@ -2120,17 +2185,15 @@ function authMiddleware(req, res, next) {
   if (!user) {
     return res.status(401).send('Authentication required.');
   }
-  if (user.name.trim() !== expectedUser) {
-    recordLoginFailure(address);
-    return res.status(401).send('Authentication required.');
-  }
   if (!config.adminHash || config.adminHash === '<bcrypt_hash_placeholder>') {
     return res.status(401).send('Admin account not configured.');
   }
-  bcrypt.compare(user.pass, config.adminHash, (err, result) => {
+  const userMatches = user.name.trim() === expectedUser;
+  const hash = userMatches ? config.adminHash : dummyAdminHash;
+  bcrypt.compare(user.pass || '', hash, (err, result) => {
     if (err) return res.status(500).send('Authentication error.');
-    if (result) {
-      loginFailures.delete(address);
+    if (userMatches && result) {
+      clearLoginFailures(address);
       return next();
     }
     recordLoginFailure(address);
@@ -2159,17 +2222,15 @@ app.post('/admin-api/login', (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const expectedUser = (config.adminUser || '').trim();
-  if (!username || username !== expectedUser || !password) {
-    recordLoginFailure(address);
-    return res.status(401).send('Access denied.');
-  }
-  bcrypt.compare(password, config.adminHash, (err, result) => {
+  const userMatches = Boolean(username) && username === expectedUser;
+  const hash = userMatches && config.adminHash ? config.adminHash : dummyAdminHash;
+  bcrypt.compare(password || '', hash, (err, result) => {
     if (err) return res.status(500).send('Authentication error.');
-    if (!result) {
+    if (!userMatches || !password || !result) {
       recordLoginFailure(address);
       return res.status(401).send('Access denied.');
     }
-    loginFailures.delete(address);
+    clearLoginFailures(address);
     const token = crypto.randomBytes(32).toString('hex');
     adminSessions[token] = { username, expiresAt: Date.now() + adminSessionMs() };
     saveAdminSessions();
@@ -2289,7 +2350,7 @@ const upload = multer({
 });
 
 function validateGuestUploadToken(req, res, next) {
-  const token = req.get('X-Guest-Token');
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) {
     return res.status(session.status).send(session.message);
@@ -2405,8 +2466,8 @@ app.post('/admin-api/setup', async (req, res) => {
   if (!username || username.length < 3 || username.length > 50) {
     return res.status(400).send('Username must be 3-50 characters');
   }
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).send('Password must be at least 8 characters');
+  if (!password || typeof password !== 'string' || password.length < ADMIN_PASSWORD_MIN) {
+    return res.status(400).send('Password must be at least 12 characters');
   }
   if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
     return res.status(400).send('Username can only contain letters, numbers, underscores, and hyphens');
@@ -2475,7 +2536,7 @@ app.get('/guest/events', (req, res) => {
 });
 
 app.post('/guest/events', (req, res) => {
-  const token = req.body?.token || req.get('X-Guest-Token');
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) {
     return res.status(session.status).send(session.message);
@@ -2531,6 +2592,7 @@ app.post('/register', async (req, res) => {
     browserUrl = browserHandoffPath(continueCode);
   }
 
+  setGuestTokenCookie(res, req, registration.token);
   res.json({
     token: registration.token,
     guest: registration.guest,
@@ -2541,7 +2603,7 @@ app.post('/register', async (req, res) => {
 });
 
 app.post('/guest/validate', (req, res) => {
-  const { token } = req.body;
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (session.status === 410) {
     return res.status(410).json({ valid: false, error: 'Session expired (checkout passed)' });
@@ -2564,7 +2626,7 @@ app.post('/guest/validate', (req, res) => {
 });
 
 app.post('/guest/home-session', (req, res) => {
-  const token = req.body?.token || req.get('X-Guest-Token');
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) {
     return res.status(session.status || 401).send(session.message || 'Valid guest session required');
@@ -2584,7 +2646,7 @@ app.get(GUEST_HOME_PATH, (req, res) => {
 });
 
 app.post('/guest/link-code', async (req, res) => {
-  const token = req.body?.token || req.get('X-Guest-Token');
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) {
     return res.status(session.status).send(session.message);
@@ -2645,7 +2707,9 @@ app.post('/guest/link-device', async (req, res) => {
     saveSessions();
   }
 
-  res.json(await claimGuestVisit(req, entry.guestToken, guest));
+  const claimed = await claimGuestVisit(req, entry.guestToken, guest);
+  setGuestTokenCookie(res, req, entry.guestToken);
+  res.json(claimed);
 });
 
 app.post('/guest/resume', async (req, res) => {
@@ -2667,11 +2731,13 @@ app.post('/guest/resume', async (req, res) => {
   if (!name || guest.name.trim().toLowerCase() !== name.toLowerCase()) {
     return res.status(404).send('That visit was not found. Use a device link code from the phone you registered on.');
   }
-  res.json(await claimGuestVisit(req, token, guest));
+  const claimed = await claimGuestVisit(req, token, guest);
+  setGuestTokenCookie(res, req, token);
+  res.json(claimed);
 });
 
 app.post('/guest/unifi-authorize', async (req, res) => {
-  const token = req.body?.token || req.get('X-Guest-Token');
+  const token = guestTokenFromRequest(req);
   const session = getGuestSession(token);
   if (!session.guest) {
     return res.status(session.status).send(session.message);
@@ -3169,7 +3235,8 @@ app.get('/admin-api/unifi', authMiddleware, (req, res) => {
     siteId: config.unifiSiteId || '',
     apiKeyConfigured: Boolean(config.unifiApiKey),
     tlsInsecure: Boolean(config.unifiConsoleUrl) && unifiTlsInsecureEnabled(),
-    tlsFingerprint: config.unifiTlsFingerprint || ''
+    tlsFingerprint: config.unifiTlsFingerprint || '',
+    tlsUnverifiedWarning: unifiTlsWouldSendKeyUnverified()
   });
 });
 
@@ -3203,10 +3270,29 @@ app.post('/admin-api/unifi', authMiddleware, (req, res) => {
       siteId: config.unifiSiteId || '',
       apiKeyConfigured: Boolean(config.unifiApiKey),
       tlsInsecure: Boolean(config.unifiConsoleUrl) && unifiTlsInsecureEnabled(),
-      tlsFingerprint: config.unifiTlsFingerprint || ''
+      tlsFingerprint: config.unifiTlsFingerprint || '',
+      tlsUnverifiedWarning: unifiTlsWouldSendKeyUnverified()
     });
   } catch (err) {
     res.status(400).send(err.message);
+  }
+});
+
+app.post('/admin-api/unifi/capture-pin', authMiddleware, async (req, res) => {
+  try {
+    const consoleUrl = normalizeConsoleUrl(req.body?.consoleUrl || config.unifiConsoleUrl);
+    if (!consoleUrl) return res.status(400).send('UniFi console URL is required');
+    const fingerprint = await readControllerFingerprint(consoleUrl);
+    config.unifiConsoleUrl = consoleUrl;
+    config.unifiTlsFingerprint = fingerprint;
+    saveConfig();
+    res.json({
+      success: true,
+      tlsFingerprint: fingerprint,
+      tlsUnverifiedWarning: unifiTlsWouldSendKeyUnverified()
+    });
+  } catch (err) {
+    res.status(400).send(err.message || 'Could not read the UniFi certificate');
   }
 });
 
@@ -3855,6 +3941,10 @@ app.use((req, res, next) => {
 const listenHost = listenHostFromConfig(config);
 const server = app.listen(port, listenHost, () => {
   console.log(`Guest Portal backend is running at http://${listenHost}:${port}`);
+  const storedListen = typeof config.listenHost === 'string' ? config.listenHost.trim() : '';
+  if (!storedListen && config.adminHash && config.adminHash !== '<bcrypt_hash_placeholder>') {
+    console.warn('WARNING: this upgraded config has no listenHost, so the portal is listening on every interface. Set listenHost to the portal address and allow TCP 3000 only from the reverse proxy. The bind address is unchanged until you set listenHost.');
+  }
 });
 
 server.on('upgrade', (req, socket, head) => {

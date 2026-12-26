@@ -6,6 +6,7 @@ const {
   kioskSearch,
   classifyDashboardPath,
   looksLikeDashboardTraffic,
+  copyRequestHeaders,
   GUEST_HOME_PATH,
   EMBED_PATH
 } = require('../dashboard-proxy');
@@ -29,5 +30,23 @@ assert.strictEqual(classifyDashboardPath('/energy', target.pathname), 'blocked')
 assert.strictEqual(looksLikeDashboardTraffic(GUEST_HOME_PATH), true);
 assert.strictEqual(looksLikeDashboardTraffic(EMBED_PATH), true);
 assert.strictEqual(looksLikeDashboardTraffic('/welcome.html'), false);
+
+const forwarded = copyRequestHeaders({
+  headers: {
+    cookie: 'adminSession=secret; unifiClient=mac; gpDash=dash; guestToken=guest; ha=keep',
+    'x-admin-ui': '1',
+    'x-guest-token': 'guest',
+    authorization: 'Basic abc',
+    connection: 'keep-alive',
+    accept: 'text/html'
+  }
+}, 'hass.example');
+assert.strictEqual(forwarded.cookie, 'ha=keep');
+assert.strictEqual(forwarded.accept, 'text/html');
+assert.strictEqual(forwarded.host, 'hass.example');
+assert.strictEqual(forwarded['x-admin-ui'], undefined);
+assert.strictEqual(forwarded['x-guest-token'], undefined);
+assert.strictEqual(forwarded.authorization, undefined);
+assert.strictEqual(forwarded.connection, undefined);
 
 console.log('dashboard-proxy path rules ok');
