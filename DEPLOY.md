@@ -10,7 +10,13 @@ Choose one of the install paths below. **Git is not required on the Proxmox host
 
 ### Path A — Remote installer from Proxmox host (recommended)
 
-Run this directly in the **Proxmox host shell**. It downloads the installer with `curl` and creates the Guest Portal LXC for you:
+Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. The preferred form downloads the file, then starts it with a clean environment:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
+```
+
+The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it:
 
 Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads `setup.sh` from the same tag and refuses to run it unless the SHA-256 matches `MANIFEST.md`.
 
@@ -23,16 +29,29 @@ bash install.sh
 Preview the plan without making changes:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
 bash install.sh --dry-run
 ```
 
 Update an existing container from the host:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 bash install.sh --update <ctid>
 ```
 
-Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container.
+`install.sh` and `setup.sh` keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+
+Upgrade notes, if a checkout fails after this installer lands on main:
+
+- Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
+- Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.
+- Group-writable helper path: run `chmod go-w` on `scripts`, `scripts/lib`, and `scripts/lib/readout.sh`.
+- MANIFEST mismatch: restore the checkout files, or copy a matching `MANIFEST.md` from the same commit.
+
+The same install commands, proxy note, and upgrade notes are in the [README Proxmox setup section](README.md#proxmox-production-no-git-on-host).
+
+Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it stops if a SHA-256 is missing or does not match. A lone `setup.sh` needs that helper next to the script; it does not load one from the current directory. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
 
 ### Path B — Manual LXC, then setup inside the container
 
@@ -212,6 +231,7 @@ If that command prints an error, fix that issue before rerunning the installer.
 Use the remote installer with `--update`:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
 echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
 bash install.sh --update <ctid>
@@ -364,6 +384,7 @@ See [BACKUP.md](BACKUP.md) for config backup, restore, and NAS permission checks
 - [ ] Run `ADMIN_USER=admin ADMIN_PASS='<password>' bash test-suite.sh` to validate all endpoints
 - [ ] Verify `systemctl status guest-portal` shows active
 - [ ] Confirm service restarts after `systemctl restart guest-portal`
+- [ ] Run remote installer dry-run: download `install.sh`, then `env -i bash /root/guest-portal-install.sh --dry-run`
 - [ ] Download the tagged `install.sh`, check its SHA-256, then run `bash install.sh --dry-run`
 - [ ] Use `bash setup.sh --update <ctid>` for existing installs and confirm prompts before changes
 - [ ] Run `updateguest update --dry-run` inside the LXC, then `updateguest update -y` for routine code updates

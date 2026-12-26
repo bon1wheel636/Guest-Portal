@@ -51,7 +51,19 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
 
 ### Proxmox production (no git on host)
 
-Download the tagged installer, verify the checksum, then run it in the **Proxmox host shell**. Replace the checksum with the value published for that tag if you are installing a later release:
+Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. The preferred form downloads the file, then starts it with a clean environment:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
+```
+
+The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+```
+
+For a tagged release, download the installer, verify the checksum, then run it. Replace the checksum with the value published for that tag if you are installing a later release:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
@@ -59,12 +71,52 @@ echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.
 bash install.sh
 ```
 
-Useful modes:
+Useful modes, still as one line each:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 bash install.sh --dry-run
 bash install.sh --update <ctid>
 ```
+
+`install.sh` and `setup.sh` re-exec with a reduced environment and keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`, and contains no control characters. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+
+The installer prints a standard LXC build readout. Pass `--plain`, or set `NO_COLOR`, for logs. Sample output, with placeholders only:
+
+```
+Using Default Install on node pve.example.com
+PVE: pve-manager/9.0.0/placeholder  Kernel: 6.8.12-placeholder
+Engine commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+Scripts commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+OS/version: debian 13
+CT type: unprivileged
+CT ID: <ctid>
+Hostname: guest-portal
+Disk: 4 GB on local-lvm
+CPU cores: 1
+RAM: 512 MiB
+Bridge: vmbr0
+IPv4: dhcp
+Admin password: pending
+
+Creating a Guest Portal LXC using the above settings
+
+[ok] Storage local-lvm (lvmthin): 80 GiB free, 20 GiB used
+[ok] Template present and valid: local:vztmpl/debian-13-standard_placeholder_amd64.tar.zst
+[ok] Local settings/defaults: not saved on this host
+[..] Creating LXC container <ctid>
+[ok] Created LXC container <ctid>
+```
+
+A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. Printed hostnames, bridges, addresses, DNS, and version strings drop C0 controls, DEL, and UTF-8 C1 sequences, and they keep valid multibyte characters such as À.
+
+Upgrade notes, if a checkout fails after this installer lands on main:
+
+- Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
+- Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.
+- Group-writable helper path: run `chmod go-w` on `scripts`, `scripts/lib`, and `scripts/lib/readout.sh`.
+- MANIFEST mismatch: restore the checkout files, or copy a matching `MANIFEST.md` from the same commit. `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from `https://raw.githubusercontent.com`, hashes them with the system `sha256sum`, and refuses to run if a SHA-256 is missing or does not match. It hashes those files again immediately before `bash` runs `setup.sh`. `GUEST_PORTAL_RAW_BASE` is ignored unless `GUEST_PORTAL_INSTALL_TEST=1`, and even then the URL must be `https://raw.githubusercontent.com`. `--branch` and that override cannot be used together. From a git checkout, keep `scripts/lib/readout.sh` and `MANIFEST.md` next to the installer. The checkout is hashed against that manifest. The helper path must stay under the script directory, with no symlink in `scripts`, `scripts/lib`, or `readout.sh`, and those paths must be owned by root or the script owner and not group- or other-writable. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
 
@@ -176,6 +228,12 @@ The admin command and login message are covered without a running server:
 
 ```bash
 bash scripts/test-admin-cli.sh
+```
+
+The LXC build readout helper is covered with placeholder values only:
+
+```bash
+bash scripts/test-readout.sh
 ```
 
 ---
