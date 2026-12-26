@@ -930,6 +930,27 @@ test_guest_link_code_qr() {
     else
         fail "Device link codes use 16 hex characters" "16 hex chars" "$code"
     fi
+
+    local sessions admin_js
+    sessions=$(admin_curl "$BASE_URL/admin-api/sessions")
+    if echo "$sessions" | python3 -c '
+import json, sys
+code = sys.argv[1]
+rows = json.load(sys.stdin)
+match = next((row for row in rows if row.get("code") == code), None)
+ok = bool(match) and match.get("guest") is None and match.get("type") == "device-link"
+sys.exit(0 if ok else 1)
+' "$code"; then
+        pass "A pending device-link code lists with a null guest"
+    else
+        fail "A pending device-link code lists with a null guest" "guest null and type device-link" "$sessions"
+    fi
+    admin_js=$(curl -s "$BASE_URL/admin.js")
+    if [[ "$admin_js" == *"pending device link"* ]] && [[ "$admin_js" == *"sess.guest && typeof sess.guest"* ]]; then
+        pass "Admin Guests tab labels a pending device link"
+    else
+        fail "Admin Guests tab labels a pending device link" "pending device link guard" "admin.js missing the guard"
+    fi
 }
 
 test_device_link_code_not_consumed_by_legacy_session_get() {
@@ -3717,10 +3738,19 @@ test_security_hardening_suite() {
 
     local home_html
     home_html=$(curl -s "$BASE_URL/guest/home")
-    if [[ "$home_html" == *'sandbox="allow-scripts allow-same-origin allow-forms allow-modals"'* && "$home_html" != *'allow-top-navigation'* ]]; then
+    if [[ "$home_html" == *'sandbox="allow-scripts allow-same-origin allow-forms allow-modals"'* && "$home_html" != *'allow-top-navigation'* && "$home_html" == *'separate origin'* ]]; then
         pass "Room iframe is sandboxed without top navigation"
     else
         fail "Room iframe is sandboxed without top navigation" "sandbox without allow-top-navigation" "$home_html"
+    fi
+
+    local home_js register_page
+    home_js=$(curl -s "$BASE_URL/home.js")
+    register_page=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/index.html")
+    if [[ "$home_js" == *"window.location.href = '/index.html'"* ]] && [[ "$home_js" != *"window.location.href = 'index.html'"* ]] && [[ "$register_page" == "200" ]]; then
+        pass "Smart Home sends an unauthenticated visitor to the registration page"
+    else
+        fail "Smart Home sends an unauthenticated visitor to the registration page" "absolute /index.html and HTTP 200" "status=$register_page"
     fi
 
     local fake_token_status

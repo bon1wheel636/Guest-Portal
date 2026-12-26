@@ -12,6 +12,7 @@
     <span>Smart Home</span>
   </header>
   <p id="homeStatus" class="home-shell-status">Opening your room controls…</p>
+  <!-- allow-scripts with allow-same-origin is required while Home Assistant is proxied on this portal origin. A tighter sandbox needs the dashboard on a separate origin. -->
   <iframe id="homeFrame" class="home-shell-frame" title="Room controls" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
 
   <script src="/home.js"></script>

@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const express = require('express');
+const proxyaddr = require('proxy-addr');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -56,6 +57,36 @@ function main() {
   assert.strictEqual(normalizeTrustedProxy('2001:db8::8%eth0').ok, false);
   assert.strictEqual(normalizeTrustedProxy('2001:db8::/32').ok, true);
   assert.strictEqual(normalizeTrustedProxy('192.0.2.0/16').ok, true);
+  assert.strictEqual(normalizeTrustedProxy('::ffff:192.0.2.0/97').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::ffff:192.0.2.8').value, '192.0.2.8');
+  assert.strictEqual(normalizeTrustedProxy('::ffff:192.0.2.0/112').value, '192.0.2.0/16');
+  assert.strictEqual(normalizeTrustedProxy('::ffff:0:0:0:0/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('0:0:ffff::/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::1').value, '::1');
+  assert.strictEqual(normalizeTrustedProxy('::').ok, false);
+
+  const embeddings = [
+    ['mapped', '::ffff:'],
+    ['compat', '::'],
+    ['siit', '::ffff:0:']
+  ];
+  for (const [label, prefixText] of embeddings) {
+    for (let length = 96; length <= 128; length += 1) {
+      const input = `${prefixText}192.0.2.8/${length}`;
+      const result = normalizeTrustedProxy(input);
+      const ipv4Prefix = length - 96;
+      const shouldAccept = length > 96 && ipv4Prefix >= 16;
+      assert.strictEqual(result.ok, shouldAccept, `${label} ${input}`);
+      if (shouldAccept) {
+        const expected = ipv4Prefix === 32 ? '192.0.2.8' : `192.0.2.8/${ipv4Prefix}`;
+        assert.strictEqual(result.value, expected, `${label} canonical ${input}`);
+        const trust = proxyaddr.compile(result.value.split(','));
+        assert.strictEqual(trust('198.51.100.9', 0), false, `${label} outside ${input}`);
+        assert.strictEqual(trust('::ffff:198.51.100.9', 0), false, `${label} mapped outside ${input}`);
+        assert.strictEqual(trust('192.0.2.8', 0), true, `${label} inside ${input}`);
+      }
+    }
+  }
   assert.strictEqual(expressCanCompileTrustedProxy('192.0.2.8'), true);
   assert.strictEqual(expressCanCompileTrustedProxy('::0.0.0.0/96'), false);
   assert.strictEqual(trustProxySetting({ trustedProxy: '::0.0.0.0/96' }), 'loopback');

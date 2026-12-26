@@ -825,7 +825,11 @@
       ul.innerHTML = '';
       sessions.forEach(sess => {
         const li = document.createElement('li');
-        li.textContent = `${sess.code} → ${sess.guest.name} (${sess.guest.room}) [${Math.ceil(sess.minutesLeft)}m]`;
+        const guest = sess.guest && typeof sess.guest === 'object' ? sess.guest : null;
+        const who = guest && guest.name
+          ? `${guest.name} (${guest.room || 'no room'})`
+          : 'pending device link';
+        li.textContent = `${sess.code} → ${who} [${Math.ceil(sess.minutesLeft)}m]`;
         const btn = document.createElement('button');
         btn.textContent = 'Revoke';
         btn.className = 'btn-danger-inline';

@@ -256,12 +256,14 @@ function trustedProxyRangeError(address, prefix, family) {
   }
   const covers = [
     // IPv4-compatible ::/96, IPv4-mapped ::ffff:0:0/96, SIIT ::ffff:0:0:0/96,
-    // NAT64 64:ff9b::/96, and ::ffff:0:0:0:0/96 each embed every IPv4 address.
+    // NAT64 64:ff9b::/96, the extra-zero form 0:0:ffff::/96, and
+    // ::ffff:0:0:0:0/96 (0000:0000:0000:ffff::/96) each embed every IPv4 address.
     Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0]),
     Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]),
     Buffer.from([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-    Buffer.from([0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    Buffer.from([0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    Buffer.from([0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0])
   ];
   for (const target of covers) {
     if (rangeContainsPrefix(network, prefix, target, 96)) {
@@ -276,8 +278,25 @@ function trustedProxyRangeError(address, prefix, family) {
   return '';
 }
 
+// IPv4-mapped ::ffff:0:0/96, SIIT ::ffff:0:0:0/96, and IPv4-compatible ::/96
+// carry the IPv4 address in the last 32 bits. A prefix on those forms is an
+// IPv4 prefix of length - 96, so /96 and shorter cover every IPv4 client.
+function embeddedIpv4Proxy(address, prefix) {
+  const words = expandIpv6(address);
+  if (!words) return null;
+  const [a, b, c, d, e, f, g, h] = words;
+  const mapped = a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff;
+  const siit = a === 0 && b === 0 && c === 0 && d === 0 && e === 0xffff && f === 0;
+  // :: and ::1 stay IPv6. Every other ::/96 address is the deprecated compatible form.
+  const compat = a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0
+    && !(g === 0 && (h === 0 || h === 1));
+  if (!mapped && !siit && !compat) return null;
+  return { address: ipv4FromHextets(g, h), prefix: prefix - 96 };
+}
+
 // Accept loopback, or one or more IPv4/IPv6 addresses or CIDRs.
 // IPv4 prefixes must be /16 or longer. IPv6 prefixes must be /32 or longer.
+// Mapped, SIIT, and IPv4-compatible forms are stored as the embedded IPv4.
 function normalizeTrustedProxy(raw) {
   const text = String(raw || '').trim();
   if (!text) return { ok: false, error: 'Enter at least one proxy address or CIDR.' };
@@ -308,6 +327,18 @@ function normalizeTrustedProxy(raw) {
       }
       if (prefix < min) {
         return { ok: false, error: `Refusing a catch-all or too-short prefix: ${part}` };
+      }
+    }
+    if (family === 6) {
+      const embedded = embeddedIpv4Proxy(canonical, prefix);
+      if (embedded) {
+        if (prefix <= 96 || embedded.prefix < 16) {
+          return { ok: false, error: `Refusing a catch-all or too-short prefix: ${part}` };
+        }
+        const rangeError = trustedProxyRangeError(embedded.address, embedded.prefix, 4);
+        if (rangeError) return { ok: false, error: `${rangeError}: ${part}` };
+        normalized.push(embedded.prefix === 32 ? embedded.address : `${embedded.address}/${embedded.prefix}`);
+        continue;
       }
     }
     const rangeError = trustedProxyRangeError(canonical, prefix, family);

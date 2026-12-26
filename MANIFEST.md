@@ -11,8 +11,8 @@ Files the admin command installs or reads for version 1.5.0. Sizes are bytes. SH
 | `scripts/motd/guest-portal-profile.sh` | 1307 | `ff6c674d52322be888f0c96938b8273d139fcfdbc536d908e7cb97606f946627` |
 | `scripts/setup-container.sh` | 21884 | `c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa` |
 | `scripts/setup-prompts.sh` | 26803 | `ca596cdccba913f58769988762494eb3a015e37349b2518a10110c632e2084ac` |
-| `setup.sh` | 53006 | `736c3f5180a12c31b6731c416d95691f9e7edaa10fa499f4eab8cd4e7739d34d` |
+| `setup.sh` | 55060 | `7d6869aab34c19a5404497e66718f2859001e48f803643606f55f96a889f90a3` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
-| `README.md` | 20203 | `7fc5b657818d93025ef35268bdc4c7544912529cf150a6f2f93c3c3a540aa1f6` |
-| `CHANGELOG.md` | 41408 | `ecba9815b5acbb2208d187d59bd6c8f52bb80126f7c9ba7374b09f7f86c20886` |
+| `README.md` | 20498 | `8988d8318b144d85fbb3f1c5963f9039d5fc84ec92fe1f42f7edc5773f2a9ba9` |
+| `CHANGELOG.md` | 42476 | `7798b165b08031697504749a75ff391150f61b047a28d5be4daa1218059cb226` |
 | `DEPLOY.md` | 18913 | `d779d6816d3c29d9d381d68ec9e5483a1d4bbe0432c68da306d6e3de7e4077f3` |

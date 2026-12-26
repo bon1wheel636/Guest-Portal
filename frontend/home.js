@@ -9,7 +9,7 @@ async function openDashboard() {
       headers: { 'Content-Type': 'application/json' }
     });
     if (res.status === 401 || res.status === 410 || res.status === 403) {
-      window.location.href = 'index.html';
+      window.location.href = '/index.html';
       return;
     }
     if (!res.ok) {

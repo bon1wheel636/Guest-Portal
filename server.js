@@ -3917,11 +3917,18 @@ app.get('/api/guests', authMiddleware, (req, res) => res.json(guestData));
 
 app.get('/admin-api/sessions', authMiddleware, (req, res) => {
   const now = Date.now();
-  const result = Object.entries(sessionCodes).map(([code, { guest, expires }]) => ({
-    code,
-    guest,
-    minutesLeft: (expires - now) / 60000
-  })).filter(s => s.minutesLeft > 0);
+  const result = Object.entries(sessionCodes).map(([code, entry]) => {
+    const guest = entry && entry.guest && typeof entry.guest === 'object' ? entry.guest : null;
+    const type = entry && typeof entry.type === 'string' && entry.type
+      ? entry.type
+      : (guest ? 'session' : 'device-link');
+    return {
+      code,
+      type,
+      guest,
+      minutesLeft: ((entry && entry.expires) - now) / 60000
+    };
+  }).filter(s => s.minutesLeft > 0);
   res.json(result);
 });
 

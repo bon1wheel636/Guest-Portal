@@ -146,6 +146,7 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 - Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability. Dashboard URL checks decode IPv4-compatible, SIIT-mapped, NAT64, 6to4, and Teredo addresses, then connect to the IP that was resolved and validated while keeping the original Host header and TLS server name
 - HTTPS reverse proxies: Guest Portal trusts loopback unless `trustedProxy` lists the proxy address, and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
 - The reverse proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. See the reverse proxy note above
+- The Smart Home iframe keeps `allow-scripts` with `allow-same-origin` because the dashboard is proxied on the portal origin and Home Assistant needs both. That pair is acceptable only while the frame stays on this origin. Tightening the sandbox means serving the dashboard on a separate origin
 - Session codes are one-time and time-limited
 - Guest tokens for persistent sessions with expiration dates
 - HTTPS support with TLS 1.2+, HSTS, and security headers (via nginx config)

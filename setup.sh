@@ -1088,31 +1088,89 @@ esac
 # ─── Reverse Proxy Setup ───────────────────────────────────────────────────
 
 # A reverse proxy on another host cannot reach a loopback-only listener.
-# Bind Node to the LXC address and trust only that proxy hop.
+# Bind Node to the LXC address and trust only that proxy hop. A refused or
+# skipped proxy leaves both listenHost and trustedProxy unchanged.
+gp_warn_setup_proxy_skip() {
+  echo -e "${INFO}${YW}trustedProxy stays loopback-only, and Node stays on 127.0.0.1.${CL}" >&2
+  echo -e "${INFO}${YW}Behind a reverse proxy on another host, admin access from the LAN may be locked out because every client looks like the proxy, rate limits apply to the proxy as one client, and Secure cookies or HTTPS detection may break.${CL}" >&2
+  echo -e "${INFO}${YW}Set listenHost and trustedProxy later in /etc/guest-portal/config.json, then restart guest-portal.${CL}" >&2
+}
+
+gp_validate_setup_proxy() {
+  local raw="$1"
+  local helper="${GP_TRUSTED_PROXY_HELPER:-}"
+  if [[ -n "$helper" ]]; then
+    PROXY_RAW="$raw" TRUSTED_PROXY_HELPER="$helper" node -e '
+      const { normalizeTrustedProxy } = require(process.env.TRUSTED_PROXY_HELPER);
+      const result = normalizeTrustedProxy(process.env.PROXY_RAW || "");
+      if (!result.ok) {
+        process.stderr.write(result.error + "\n");
+        process.exit(1);
+      }
+      process.stdout.write(result.value);
+    '
+    return
+  fi
+  local proxy_b64
+  proxy_b64=$(printf '%s' "$raw" | base64 -w0)
+  pct exec "$CT_ID" -- bash -c "
+    proxy=\$(printf '%s' '$proxy_b64' | base64 -d)
+    PROXY_RAW=\"\$proxy\" node -e '
+      const { normalizeTrustedProxy } = require(\"/opt/guest-portal/security-helpers.js\");
+      const result = normalizeTrustedProxy(process.env.PROXY_RAW || \"\");
+      if (!result.ok) {
+        process.stderr.write(result.error + \"\\n\");
+        process.exit(1);
+      }
+      process.stdout.write(result.value);
+    '
+  "
+}
+
+# Prints the normalized proxy. Returns 0 when valid, 2 when the user skips,
+# and 1 when a non-interactive value is refused. Writes nothing to config.
+gp_prompt_trusted_proxy() {
+  local answer="${1:-}"
+  local normalized=""
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    if [[ -z "${answer// }" ]]; then
+      gp_warn_setup_proxy_skip
+      return 2
+    fi
+    if normalized=$(gp_validate_setup_proxy "$answer"); then
+      printf '%s' "$normalized"
+      return 0
+    fi
+    echo -e "${INFO}${YW}That proxy address was refused. listenHost and trustedProxy were left unchanged.${CL}" >&2
+    gp_warn_setup_proxy_skip
+    return 1
+  fi
+  while true; do
+    if [[ -z "${answer// }" ]]; then
+      read -r -p "  Reverse proxy IP or CIDR (example 192.0.2.8, blank or skip to leave loopback): " answer || answer=""
+    fi
+    if [[ -z "${answer// }" || "${answer,,}" == "skip" ]]; then
+      gp_warn_setup_proxy_skip
+      return 2
+    fi
+    if normalized=$(gp_validate_setup_proxy "$answer"); then
+      printf '%s' "$normalized"
+      return 0
+    fi
+    echo -e "${INFO}${YW}That proxy address was refused. Use an IPv4 or IPv6 address or CIDR, not a catch-all.${CL}" >&2
+    answer=""
+  done
+}
+
 gp_set_remote_proxy_listen() {
   local listen_ip="$1"
   local proxy_ip="$2"
-  local listen_b64 proxy_b64 proxy_ok=1 normalized=""
-  if [[ -n "$proxy_ip" ]]; then
-    proxy_b64=$(printf '%s' "$proxy_ip" | base64 -w0)
-    if normalized=$(pct exec "$CT_ID" -- bash -c "
-      proxy=\$(printf '%s' '$proxy_b64' | base64 -d)
-      PROXY_RAW=\"\$proxy\" node -e '
-        const { normalizeTrustedProxy } = require(\"/opt/guest-portal/security-helpers.js\");
-        const result = normalizeTrustedProxy(process.env.PROXY_RAW || \"\");
-        if (!result.ok) {
-          process.stderr.write(result.error + \"\\n\");
-          process.exit(1);
-        }
-        process.stdout.write(result.value);
-      '
-    "); then
-      proxy_ip="$normalized"
-    else
-      proxy_ok=0
-      proxy_ip=""
-      echo -e "${INFO}${YW}That proxy address was refused. trustedProxy stays loopback-only.${CL}"
-    fi
+  local listen_b64 proxy_b64 normalized=""
+  if normalized=$(gp_prompt_trusted_proxy "$proxy_ip"); then
+    proxy_ip="$normalized"
+  else
+    # Skip or a refused non-interactive value leaves the install unchanged.
+    return 0
   fi
   listen_b64=$(printf '%s' "$listen_ip" | base64 -w0)
   proxy_b64=$(printf '%s' "$proxy_ip" | base64 -w0)
@@ -1122,9 +1180,7 @@ gp_set_remote_proxy_listen() {
     chmod 600 /etc/guest-portal/config.json
     systemctl restart guest-portal
   "
-  if [[ "$proxy_ok" -eq 0 ]]; then
-    return 0
-  fi
+  echo -e "${INFO}${YW}Node now listens on ${listen_ip}:3000 so the proxy can reach it. Restrict TCP 3000 to the proxy.${CL}"
 }
 
 # Detect container IP
@@ -1184,9 +1240,7 @@ case "$proxy_choice" in
     echo ""
     echo -e "${TAB}  See PROXY.md for split DNS, Cloudflare DNS challenge, and hardening notes."
     echo ""
-    read -r -p "  Nginx Proxy Manager IP (example 192.0.2.8, blank to keep loopback trust): " npm_ip
-    gp_set_remote_proxy_listen "$NODEJS_IP" "${npm_ip:-}"
-    echo -e "${INFO}${YW}Node now listens on ${NODEJS_IP}:3000 so the proxy can reach it. Restrict TCP 3000 to the proxy.${CL}"
+    gp_set_remote_proxy_listen "$NODEJS_IP" ""
     ;;
   2)
     echo ""

@@ -58,6 +58,15 @@ expect_reject "reject 0.0.0.0/1" "0.0.0.0/1"
 expect_reject "reject 128.0.0.0/1" "128.0.0.0/1"
 expect_reject "reject garbage" "not-a-proxy"
 expect_reject "reject a bad address in a list" "192.0.2.8, nope"
+expect_reject "reject mapped /97" "::ffff:192.0.2.0/97"
+expect_reject "reject SIIT /111" "::ffff:0:192.0.2.0/111"
+expect_reject "reject compat /96" "::192.0.2.0/96"
+expect_reject "reject ::ffff:0:0:0:0/96" "::ffff:0:0:0:0/96"
+expect_ok "mapped host becomes IPv4" "::ffff:192.0.2.8" "192.0.2.8"
+expect_ok "mapped /112 becomes IPv4 /16" "::ffff:192.0.2.0/112" "192.0.2.0/16"
+expect_ok "SIIT host becomes IPv4" "::ffff:0:192.0.2.8" "192.0.2.8"
+expect_ok "compat host becomes IPv4" "::192.0.2.8" "192.0.2.8"
+expect_ok "IPv6 loopback stays IPv6" "::1" "::1"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -154,6 +163,69 @@ if [[ "$mode" == "600" ]]; then
   pass "trustedProxy write keeps mode 0600"
 else
   fail "trustedProxy write keeps mode 0600"
+fi
+
+# setup.sh proxy prompt: extract the functions and stub validation against the repo helper.
+SETUP="$ROOT/setup.sh"
+# These are read by the setup.sh functions extracted below.
+# shellcheck disable=SC2034
+INFO=""
+# shellcheck disable=SC2034
+YW=""
+# shellcheck disable=SC2034
+CL=""
+eval "$(sed -n '/^gp_warn_setup_proxy_skip()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_validate_setup_proxy()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_prompt_trusted_proxy()/,/^}/p' "$SETUP")"
+export GP_TRUSTED_PROXY_HELPER="$ROOT/security-helpers.js"
+
+nonint_bad="$(gp_prompt_trusted_proxy '::ffff:192.0.2.0/97' </dev/null 2>"$work/setup-nonint.err" || true)"
+if [[ -z "$nonint_bad" ]] && grep -q 'left unchanged' "$work/setup-nonint.err" && grep -q 'locked out' "$work/setup-nonint.err"; then
+  pass "non-interactive setup refuses a bad proxy and changes nothing"
+else
+  fail "non-interactive setup refuses a bad proxy and changes nothing"
+fi
+
+nonint_ok="$(gp_prompt_trusted_proxy '::ffff:192.0.2.8' </dev/null)"
+if [[ "$nonint_ok" == "192.0.2.8" ]]; then
+  pass "non-interactive setup stores the canonical proxy"
+else
+  fail "non-interactive setup stores the canonical proxy (got '${nonint_ok}')"
+fi
+
+interactive_out="$(SETUP="$SETUP" ROOT="$ROOT" python3 - << 'PY'
+import os, pty, select
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["GP_TRUSTED_PROXY_HELPER"] = os.environ["ROOT"] + "/security-helpers.js"
+    os.execvp("bash", ["bash", "-c", r'''
+INFO= YW= CL=
+eval "$(sed -n '/^gp_warn_setup_proxy_skip()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_validate_setup_proxy()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_prompt_trusted_proxy()/,/^}/p' "$SETUP")"
+gp_prompt_trusted_proxy ""
+'''])
+os.write(fd, b"::ffff:192.0.2.0/97\n192.0.2.8\n")
+out = b""
+while True:
+    ready, _, _ = select.select([fd], [], [], 3)
+    if not ready:
+        break
+    try:
+        chunk = os.read(fd, 1024)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+os.waitpid(pid, 0)
+print(out.decode("utf-8", "replace"))
+PY
+)"
+if [[ "$interactive_out" == *"refused"* && "$interactive_out" == *"192.0.2.8"* ]]; then
+  pass "interactive setup re-prompts after a refused proxy"
+else
+  fail "interactive setup re-prompts after a refused proxy"
 fi
 
 if [[ "$FAILED" -eq 0 ]]; then
