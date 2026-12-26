@@ -79,6 +79,7 @@ All notable changes to this project will be documented here.
 - SMB credential files are created with `install -m 600`.
 - `guest-portal.service` sets `UMask=0077`.
 - `install.sh` re-execs a temp copy under `env -i` when it is started with `bash -c`, so `BASH_ENV` cannot skip the clean environment. Validated proxy variables are kept.
+- `install.sh` ignores an inherited `GP_INSTALLER_CLEAN` or `GP_INSTALL_COPY`. The clean re-exec is accepted only when a nonce matches the directory this installer created, and cleanup removes only that copy.
 - The proxy prompt stops when stdin closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
 
 ## [1.4.3] - 2026-12-26

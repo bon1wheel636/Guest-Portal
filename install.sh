@@ -20,11 +20,94 @@
 # A mismatch or a missing manifest entry aborts. Unverified remote code
 # is not executed.
 
+# Drop inherited markers before anything else. A caller-supplied
+# GP_INSTALLER_CLEAN or GP_INSTALL_COPY is not proof of a clean re-exec.
+_gp_nonce_in="${GP_INSTALL_NONCE-}"
+_gp_dir_in="${GP_INSTALL_DIR-}"
+_gp_copy_in="${GP_INSTALL_COPY-}"
+_gp_funcs_in="$(declare -F)"
+unset GP_INSTALLER_CLEAN GP_INSTALL_COPY GP_INSTALL_NONCE GP_INSTALL_DIR
+
+gp_owned_mode() {
+  local path="$1" want_mode="$2" want_type="$3"
+  local uid mode
+  [[ -e "$path" && ! -L "$path" ]] || return 1
+  if [[ "$want_type" == dir ]]; then
+    [[ -d "$path" ]] || return 1
+  else
+    [[ -f "$path" ]] || return 1
+  fi
+  uid="$(/usr/bin/stat -c '%u' -- "$path")" || return 1
+  mode="$(/usr/bin/stat -c '%a' -- "$path")" || return 1
+  [[ "$uid" == "$(/usr/bin/id -u)" && "$mode" == "$want_mode" ]]
+}
+
+gp_env_allows_clean() {
+  local name
+  [[ -z "${BASH_ENV:-}" && -z "${ENV:-}" ]] || return 1
+  [[ -z "$_gp_funcs_in" ]] || return 1
+  while IFS= read -r name; do
+    case "$name" in
+      PATH|HOME|TERM|LANG|USER|PWD|SHLVL|_|OLDPWD|SHELLOPTS|BASHOPTS) ;;
+      GP_INSTALL_NONCE|GP_INSTALL_DIR|GP_INSTALL_COPY) ;;
+      GUEST_PORTAL_REPO|GUEST_PORTAL_BRANCH|GUEST_PORTAL_RAW_BASE) ;;
+      GUEST_PORTAL_INSTALL_TEST|GUEST_PORTAL_TEST_DIR|NO_COLOR) ;;
+      HTTPS_PROXY|HTTP_PROXY|NO_PROXY|https_proxy|http_proxy|no_proxy) ;;
+      *) return 1 ;;
+    esac
+  done < <(compgen -e)
+}
+
+# The clean re-exec is accepted only when this process can verify the nonce
+# directory created by the parent. A matching directory is still refused when
+# the environment is not the one env -i passed through.
+gp_verify_clean_reexec() {
+  local nonce_file nonce_got
+  gp_env_allows_clean || return 1
+  [[ "$_gp_nonce_in" =~ ^[0-9a-f]{32}$ ]] || return 1
+  [[ "$_gp_dir_in" =~ ^/tmp/guest-portal-install\.[A-Za-z0-9]{8}$ ]] || return 1
+  gp_owned_mode "$_gp_dir_in" 700 dir || return 1
+  nonce_file="${_gp_dir_in}/nonce"
+  gp_owned_mode "$nonce_file" 600 file || return 1
+  nonce_got="$(<"$nonce_file")"
+  nonce_got="${nonce_got//$'\n'/}"
+  [[ "$nonce_got" == "$_gp_nonce_in" ]] || return 1
+  if [[ -n "$_gp_copy_in" ]]; then
+    [[ "$_gp_copy_in" == "${_gp_dir_in}/install.sh" ]] || return 1
+    gp_owned_mode "$_gp_copy_in" 700 file || return 1
+  fi
+}
+
+gp_new_install_nonce() {
+  _gp_dir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+  /bin/chmod 700 "$_gp_dir"
+  _gp_nonce="$(/usr/bin/od -An -N16 -tx1 /dev/urandom)"
+  _gp_nonce="${_gp_nonce//[[:space:]]/}"
+  printf '%s\n' "$_gp_nonce" > "${_gp_dir}/nonce"
+  /bin/chmod 600 "${_gp_dir}/nonce"
+}
+
+_gp_verified=0
+if gp_verify_clean_reexec; then
+  _gp_verified=1
+  # Remove only the temp copy and nonce directory this installer created.
+  if [[ -n "$_gp_copy_in" && "$_gp_copy_in" == "${_gp_dir_in}/install.sh" ]]; then
+    /bin/rm -f -- "$_gp_copy_in"
+  fi
+  /bin/rm -f -- "${_gp_dir_in}/nonce"
+  /bin/rmdir -- "$_gp_dir_in" 2>/dev/null || true
+fi
+unset _gp_nonce_in _gp_copy_in
+if [[ "$_gp_verified" -eq 1 ]]; then
+  unset _gp_dir_in
+fi
+
 # Re-exec once with a minimal environment so BASH_ENV, imported functions,
 # and an inherited PATH cannot run ahead of the checks below.
 # bash -c "$(curl ...)" has no script file, so copy the -c text and re-exec that.
-if [[ -z "${GP_INSTALLER_CLEAN:-}" && -n "${BASH_EXECUTION_STRING:-}" ]]; then
-  _gp_copy="$(/usr/bin/mktemp /tmp/guest-portal-install.XXXXXX)"
+if [[ "$_gp_verified" -ne 1 && -n "${BASH_EXECUTION_STRING:-}" ]]; then
+  gp_new_install_nonce
+  _gp_copy="${_gp_dir}/install.sh"
   printf '%s\n' "$BASH_EXECUTION_STRING" > "$_gp_copy"
   /bin/chmod 700 "$_gp_copy"
   _gp_env=(
@@ -33,7 +116,8 @@ if [[ -z "${GP_INSTALLER_CLEAN:-}" && -n "${BASH_EXECUTION_STRING:-}" ]]; then
     TERM="${TERM:-dumb}"
     LANG="${LANG:-C.UTF-8}"
     USER="${USER:-root}"
-    GP_INSTALLER_CLEAN=1
+    GP_INSTALL_NONCE="$_gp_nonce"
+    GP_INSTALL_DIR="$_gp_dir"
     GP_INSTALL_COPY="$_gp_copy"
   )
   [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
@@ -55,19 +139,21 @@ if [[ -z "${GP_INSTALLER_CLEAN:-}" && -n "${BASH_EXECUTION_STRING:-}" ]]; then
   exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_copy" "$@"
 fi
 
-if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
+if [[ "$_gp_verified" -ne 1 ]]; then
   _gp_src="${BASH_SOURCE[0]:-}"
   if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
     case "$_gp_src" in
       /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
       *)
+        gp_new_install_nonce
         _gp_env=(
           PATH=/usr/sbin:/usr/bin:/sbin:/bin
           HOME="${HOME:-/root}"
           TERM="${TERM:-dumb}"
           LANG="${LANG:-C.UTF-8}"
           USER="${USER:-root}"
-          GP_INSTALLER_CLEAN=1
+          GP_INSTALL_NONCE="$_gp_nonce"
+          GP_INSTALL_DIR="$_gp_dir"
         )
         [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
         [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
@@ -95,10 +181,6 @@ fi
 unset BASH_ENV ENV
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-if [[ -n "${GP_INSTALL_COPY:-}" && -f "${GP_INSTALL_COPY}" ]]; then
-  /bin/rm -f -- "${GP_INSTALL_COPY}"
-  unset GP_INSTALL_COPY
-fi
 
 set -euo pipefail
 

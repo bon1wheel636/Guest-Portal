@@ -860,7 +860,29 @@ if [[ "$cbash_rc" -eq 0 || "$cbash_out" == *"PLANTED_VERIFY"* || "$cbash_out" !=
   note "FAIL bash -c install.sh did not re-exec past BASH_ENV: ${cbash_out}"
   fail=1
 fi
-rm -f "$cbash_env"
+# An inherited clean marker must not skip that re-exec.
+marker_rc=0
+marker_out="$(GP_INSTALLER_CLEAN=1 BASH_ENV="$cbash_env" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash -c "$(cat "$install")" --plain 2>&1)" || marker_rc=$?
+if [[ "$marker_rc" -eq 0 || "$marker_out" == *"PLANTED_VERIFY"* || "$marker_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL inherited GP_INSTALLER_CLEAN skipped the bash -c re-exec: ${marker_out}"
+  fail=1
+fi
+file_marker_rc=0
+file_marker_out="$(GP_INSTALLER_CLEAN=1 BASH_ENV="$cbash_env" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash "$install" --plain 2>&1)" || file_marker_rc=$?
+if [[ "$file_marker_rc" -eq 0 || "$file_marker_out" == *"PLANTED_VERIFY"* || "$file_marker_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL inherited GP_INSTALLER_CLEAN skipped the install.sh re-exec: ${file_marker_out}"
+  fail=1
+fi
+# An inherited copy path must not delete a file outside the installer's temp dir.
+outside_copy="$(mktemp)"
+printf 'keep-me\n' > "$outside_copy"
+GP_INSTALLER_CLEAN=1 GP_INSTALL_COPY="$outside_copy" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash "$install" --plain >/dev/null 2>&1 || true
+GP_INSTALL_COPY="$outside_copy" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash -c "$(cat "$install")" --plain >/dev/null 2>&1 || true
+if [[ ! -f "$outside_copy" ]] || ! grep -qx 'keep-me' "$outside_copy"; then
+  note "FAIL inherited GP_INSTALL_COPY deleted an outside file"
+  fail=1
+fi
+rm -f "$outside_copy" "$cbash_env"
 rm -rf "$cserve"
 
 if [[ "$fail" -ne 0 ]]; then
