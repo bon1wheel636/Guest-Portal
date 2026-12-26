@@ -221,12 +221,20 @@ readout_mask_secret() {
 }
 
 # readout_sanitize VALUE
-# Drop C0 controls, DEL, and C1 controls so a hostname, address, or
-# version string cannot inject terminal escapes into the readout.
+# Drop C0 controls and DEL byte by byte. Drop C1 only when it is the
+# UTF-8 sequence C2 80 through C2 9F. Valid multibyte characters such as
+# À (C3 80) stay intact, including under a non-UTF-8 locale.
 readout_sanitize() {
   local value="${1:-}"
   local LC_ALL=C
-  value="${value//[$'\001'-$'\037'$'\177'$'\200'-$'\237']/}"
+  local c1=""
+  value="${value//[$'\001'-$'\037'$'\177']/}"
+  for c1 in $'\302\200' $'\302\201' $'\302\202' $'\302\203' $'\302\204' $'\302\205' $'\302\206' $'\302\207' \
+            $'\302\210' $'\302\211' $'\302\212' $'\302\213' $'\302\214' $'\302\215' $'\302\216' $'\302\217' \
+            $'\302\220' $'\302\221' $'\302\222' $'\302\223' $'\302\224' $'\302\225' $'\302\226' $'\302\227' \
+            $'\302\230' $'\302\231' $'\302\232' $'\302\233' $'\302\234' $'\302\235' $'\302\236' $'\302\237'; do
+    value="${value//"$c1"/}"
+  done
   printf '%s' "$value"
 }
 

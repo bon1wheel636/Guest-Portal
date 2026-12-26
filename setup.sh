@@ -12,16 +12,28 @@ if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
     case "$_gp_src" in
       /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
       *)
-        exec /usr/bin/env -i \
-          PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-          HOME="${HOME:-/root}" \
-          TERM="${TERM:-dumb}" \
-          LANG="${LANG:-C.UTF-8}" \
-          USER="${USER:-root}" \
-          ${GUEST_PORTAL_BOOTSTRAP_REF+GUEST_PORTAL_BOOTSTRAP_REF="$GUEST_PORTAL_BOOTSTRAP_REF"} \
-          ${NO_COLOR+NO_COLOR="$NO_COLOR"} \
-          GP_INSTALLER_CLEAN=1 \
-          /bin/bash --noprofile --norc "$_gp_src" "$@"
+        _gp_env=(
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          HOME="${HOME:-/root}"
+          TERM="${TERM:-dumb}"
+          LANG="${LANG:-C.UTF-8}"
+          USER="${USER:-root}"
+          GP_INSTALLER_CLEAN=1
+        )
+        [[ -n "${GUEST_PORTAL_BOOTSTRAP_REF+x}" ]] && _gp_env+=("GUEST_PORTAL_BOOTSTRAP_REF=${GUEST_PORTAL_BOOTSTRAP_REF}")
+        [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
+        # Brackets are literal here. A backslash-escaped ] ends the class in bash.
+        _gp_proxy_re='^[][A-Za-z0-9._~:/?#@!$&'\''()*+,;=% -]+$'
+        for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+          if [[ -n "${!_gp_proxy+x}" ]]; then
+            _gp_proxy_val="${!_gp_proxy}"
+            if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
+              && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
+              _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
+            fi
+          fi
+        done
+        exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_src" "$@"
         ;;
     esac
   fi
@@ -63,7 +75,7 @@ CREATING="${TAB}🚀${TAB}"
 STORAGE="${TAB}📸${TAB}"
 PROXY="${TAB}🔒${TAB}"
 
-msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
+msg_error() { printf '\r%b' "${CROSS}${RD}"; printf '%s' "${1}"; printf '%b\n' "${CL}" >&2; }
 
 DRY_RUN=false
 UPDATE_MODE=false
@@ -697,9 +709,13 @@ update_existing_install() {
 
   if [[ "$DRY_RUN" == "true" ]]; then
     echo -e "${TAB}${BOLD}Dry run only. Planned checks:${CL}"
-    echo -e "${TAB}  - Detect app path (${var_app_dir} or legacy /root/guest-portal)"
+    printf '%s' "${TAB}  - Detect app path ("
+    printf '%s' "${var_app_dir}"
+    printf '%s\n' " or legacy /root/guest-portal)"
     echo -e "${TAB}  - Update git checkout and npm dependencies if approved"
-    echo -e "${TAB}  - Ensure ${var_app_user} service user and ownership if approved"
+    printf '%s' "${TAB}  - Ensure "
+    printf '%s' "${var_app_user}"
+    printf '%s\n' " service user and ownership if approved"
     echo -e "${TAB}  - Rewrite hardened systemd service if approved"
     echo -e "${TAB}  - Optionally validate and set a NAS upload path"
     echo -e "${TAB}  - Restart guest-portal only if approved"
@@ -851,7 +867,9 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
 
   # Validate CT ID is not in use
   while pct status "$CT_ID" &>/dev/null; do
-    echo -e "${TAB}${RD}CT ID ${CT_ID} is already in use.${CL}"
+    printf '%b' "${TAB}${RD}CT ID "
+    printf '%s' "${CT_ID}"
+    printf '%b\n' " is already in use.${CL}"
     read -r -p "  Container ID: " CT_ID
   done
 
@@ -937,8 +955,10 @@ fi
 if [[ "$DRY_RUN" == "true" ]]; then
   echo ""
   echo -e "${TAB}${BOLD}Dry run complete. No containers, files, services, or mounts were changed.${CL}"
-  echo -e "${TAB}  Planned app path: ${var_app_dir}"
-  echo -e "${TAB}  Planned service user: ${var_app_user}"
+  printf '%s' "${TAB}  Planned app path: "
+  printf '%s\n' "${var_app_dir}"
+  printf '%s' "${TAB}  Planned service user: "
+  printf '%s\n' "${var_app_user}"
   echo -e "${TAB}  Planned isolation: ${CT_PRIVILEGE_DISPLAY}"
   exit 0
 fi
@@ -1074,25 +1094,29 @@ if [[ "$admin_choice" == "1" ]]; then
     echo
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
     echo
-    gp_xtrace_restore
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
+      unset ADMIN_PASS_CONFIRM
       break
     fi
+    unset ADMIN_PASS ADMIN_PASS_CONFIRM
+    gp_xtrace_restore
     echo -e "${TAB}${RD}Passwords do not match. Try again.${CL}"
   done
-  unset ADMIN_PASS_CONFIRM
 
   msg_info "Hashing admin password"
-  gp_xtrace_off
   # Pass the password on stdin. Do not put it on the pct exec argument list.
   # The remote script is single-quoted so the container expands its own variables.
   # shellcheck disable=SC2016
   ADMIN_HASH=$(printf '%s' "$ADMIN_PASS" | pct exec "$CT_ID" -- bash -c '
     umask 077
     tmp="$(mktemp /root/gp-admin.XXXXXX)"
+    trap '\''rm -f "$tmp"'\'' EXIT
     cat > "$tmp"
     node -e "require(\"bcrypt\").hash(require(\"fs\").readFileSync(process.argv[1],\"utf8\"),10).then(console.log)" "$tmp"
+    rc=$?
     rm -f "$tmp"
+    trap - EXIT
+    exit "$rc"
   ')
   msg_ok "Admin credentials configured (${ADMIN_USER})"
   readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
@@ -1188,7 +1212,9 @@ msg_ok "Systemd service enabled and started"
 header_info
 echo -e "${TAB}${BOLD}Photo Upload Storage${CL}"
 echo ""
-echo -e "${INFO}${YW}By default, photos are stored locally at ${var_app_dir}/uploads/${CL}"
+printf '%b' "${INFO}${YW}By default, photos are stored locally at "
+printf '%s' "${var_app_dir}"
+printf '%b\n' "/uploads/${CL}"
 echo -e "${TAB}  For unprivileged LXCs, prefer mounting NAS storage on the Proxmox host"
 echo -e "${TAB}  and bind-mounting it into the container, then choose option 3."
 echo ""
@@ -1255,27 +1281,39 @@ case "$storage_choice" in
     read -r -sp "  SMB password: " smb_pass
     echo
     readout_setting "" "SMB password" "$(readout_mask_secret "${smb_pass:-}")"
-    gp_xtrace_restore
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     msg_info "Installing CIFS client and mounting share"
-    gp_xtrace_off
     # Username and password travel on stdin, not on the pct exec argument list.
     printf '%s\n%s\n' "$smb_user" "$smb_pass" | pct exec "$CT_ID" -- bash -c "
-      IFS= read -r smb_u &&
-      IFS= read -r smb_p &&
-      apt-get install -y cifs-utils >/dev/null 2>&1 </dev/null &&
-      mkdir -p '${nas_mount}' &&
-      umask 077 &&
-      tmp=\"\$(mktemp /root/gp-smb.XXXXXX)\" &&
-      printf 'username=%s\npassword=%s\n' \"\$smb_u\" \"\$smb_p\" > \"\$tmp\" &&
-      unset smb_u smb_p &&
-      install -o root -g root -m 0600 \"\$tmp\" /etc/guest-portal/.smbcredentials &&
-      rm -f \"\$tmp\" &&
-      mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec &&
-      mkdir -p '${nas_mount}/backgrounds' &&
-      echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab
+      IFS= read -r smb_u || exit 1
+      IFS= read -r smb_p || exit 1
+      umask 077
+      tmp=\"\$(mktemp /root/gp-smb.XXXXXX)\"
+      trap 'rm -f \"\$tmp\"' EXIT
+      printf 'username=%s\npassword=%s\n' \"\$smb_u\" \"\$smb_p\" > \"\$tmp\"
+      unset smb_u smb_p
+      rc=0
+      apt-get install -y cifs-utils >/dev/null 2>&1 </dev/null || rc=\$?
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mkdir -p '${nas_mount}' || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        install -o root -g root -m 0600 \"\$tmp\" /etc/guest-portal/.smbcredentials || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mkdir -p '${nas_mount}/backgrounds' || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab || rc=\$?
+      fi
+      rm -f \"\$tmp\"
+      trap - EXIT
+      exit \"\$rc\"
     "
     unset smb_pass
     gp_xtrace_restore
@@ -1338,7 +1376,9 @@ fi
 header_info
 echo -e "${TAB}${BOLD}Reverse Proxy / HTTPS${CL}"
 echo ""
-echo -e "${GATEWAY}${DGN}Guest Portal backend: ${BGN}http://${NODEJS_IP}:3000${CL}"
+printf '%b' "${GATEWAY}${DGN}Guest Portal backend: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000${CL}"
 echo ""
 echo -e "${TAB}  1)  Nginx Proxy Manager (existing instance)"
 echo -e "${TAB}      ${DGN}Prints step-by-step NPM dashboard config${CL}"
@@ -1362,7 +1402,9 @@ case "$proxy_choice" in
     echo -e "${TAB}  ${BOLD}Details tab:${CL}"
     echo -e "${TAB}    Domain Names:       guestportal.yourdomain.com"
     echo -e "${TAB}    Scheme:             http"
-    echo -e "${TAB}    Forward Hostname:   ${GN}${NODEJS_IP}${CL}"
+    printf '%b' "${TAB}    Forward Hostname:   ${GN}"
+    printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+    printf '%b\n' "${CL}"
     echo -e "${TAB}    Forward Port:       ${GN}3000${CL}"
     echo -e "${TAB}    [x] Block Common Exploits"
     echo -e "${TAB}    [x] Websockets Support"
@@ -1472,17 +1514,24 @@ systemctl restart nginx
 
     echo ""
     echo -e "${INFO}${YW}Install certbot for HTTPS:${CL}"
-    echo -e "${TAB}  pct exec ${nginx_id} -- bash -c 'apt install -y certbot python3-certbot-nginx'"
-    echo -e "${TAB}  pct exec ${nginx_id} -- certbot --nginx -d guestportal.yourdomain.com"
+    printf '%s' "${TAB}  pct exec "
+    printf '%s' "${nginx_id}"
+    printf '%s\n' " -- bash -c 'apt install -y certbot python3-certbot-nginx'"
+    printf '%s' "${TAB}  pct exec "
+    printf '%s' "${nginx_id}"
+    printf '%s\n' " -- certbot --nginx -d guestportal.yourdomain.com"
     echo ""
     ;;
   3)
     echo ""
     echo -e "${CM}${GN}Skipping reverse proxy setup${CL}"
     echo ""
-    echo -e "${INFO}${YW}Point your reverse proxy to: ${GN}http://${NODEJS_IP}:3000${CL}"
+    printf '%b' "${INFO}${YW}Point your reverse proxy to: ${GN}http://"
+    printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+    printf '%b\n' ":3000${CL}"
     echo -e "${TAB}  See PROXY.md and the example nginx config in the repo at:"
-    echo -e "${TAB}  ${var_app_dir}/nginx/guestportal.conf"
+    printf '%s' "${TAB}  "
+    printf '%s\n' "${var_app_dir}/nginx/guestportal.conf"
     echo ""
     ;;
   *)
@@ -1493,29 +1542,50 @@ esac
 # ─── Setup Complete ────────────────────────────────────────────────────────
 
 header_info
-printf '%s\n' "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
+printf '%b\n' "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
 echo ""
-echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}  ($(readout_sanitize "${CT_HOSTNAME}"))"
-echo -e "${GATEWAY}${BOLD}${DGN}Backend: ${BGN}http://${NODEJS_IP}:3000${CL}"
-echo -e "${PROXY}${BOLD}${DGN}Admin Panel: ${BGN}http://${NODEJS_IP}:3000/admin.html${CL}"
+printf '%b' "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}"
+printf '%s' "${CT_ID}"
+printf '%b' "${CL}  ("
+printf '%s' "$(readout_sanitize "${CT_HOSTNAME}")"
+printf '%s\n' ")"
+printf '%b' "${GATEWAY}${BOLD}${DGN}Backend: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000${CL}"
+printf '%b' "${PROXY}${BOLD}${DGN}Admin Panel: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000/admin.html${CL}"
 echo ""
 echo -e "${TAB}${BOLD}Key Paths (inside container):${CL}"
-echo -e "${TAB}  Application:   ${var_app_dir}/"
+printf '%s' "${TAB}  Application:   "
+printf '%s\n' "${var_app_dir}/"
 echo -e "${TAB}  Config:        /etc/guest-portal/config.json"
 echo -e "${TAB}  Data:          /etc/guest-portal/storage.json"
 echo -e "${TAB}  Service:       systemctl status guest-portal"
 echo ""
 echo -e "${TAB}${BOLD}Useful Commands:${CL}"
-echo -e "${TAB}  ${DGN}pct enter ${CT_ID}${CL}                    Enter the container"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- systemctl status guest-portal${CL}"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- journalctl -u guest-portal -f${CL}"
+printf '%b' "${TAB}  ${DGN}pct enter "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL}                    Enter the container"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- systemctl status guest-portal"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- journalctl -u guest-portal -f"
 echo -e "${TAB}  ${DGN}bash -c \"\$(curl -fsSL .../install.sh)\"${CL}  Install/update without git on host"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- updateguest${CL}         Update app from inside container"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- updateguest --dry-run${CL} Preview update steps"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- updateguest"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- updateguest --dry-run"
 echo ""
 if [[ -z "$ADMIN_HASH" || "$ADMIN_HASH" == *"placeholder"* ]]; then
   echo -e "${INFO}${YW}Visit /admin.html to create your admin account on first login.${CL}"
 else
-  echo -e "${CM}${GN}Admin credentials are configured. Log in at /admin.html as ${BOLD}${ADMIN_USER}${CL}"
+  printf '%b' "${CM}${GN}Admin credentials are configured. Log in at /admin.html as ${BOLD}"
+  printf '%s' "${ADMIN_USER}"
+  printf '%b\n' "${CL}"
 fi
 echo ""

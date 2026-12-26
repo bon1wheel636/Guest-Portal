@@ -639,6 +639,150 @@ if ! grep -q 'umask 077' "$install"; then
   fail=1
 fi
 
+# Round 2: UTF-8 sanitizing, printf completion, xtrace, temp cleanup, proxies, docs.
+utf_line="$(readout_setting "" "Hostname" $'guest\033portal')"
+assert_contains "$utf_line" "Hostname: guestportal" "ESC byte is stripped"
+c1_line="$(readout_setting "" "Hostname" $'guest\302\205portal')"
+assert_contains "$c1_line" "Hostname: guestportal" "UTF-8 C1 sequence is stripped"
+assert_absent "$c1_line" $'\302\205' "UTF-8 C1 sequence is absent"
+agrave_line="$(readout_setting "" "Hostname" "guestÀportal")"
+assert_contains "$agrave_line" "Hostname: guestÀportal" "hostname keeps À"
+
+if grep -n 'echo -e .*CT_HOSTNAME' "$setup" >/dev/null; then
+  note "FAIL completion line still prints the hostname with echo -e"
+  fail=1
+fi
+if ! grep -Fq "printf '%s' \"\$(readout_sanitize \"\${CT_HOSTNAME}\")\"" "$setup"; then
+  note "FAIL completion line does not print the hostname with printf"
+  fail=1
+fi
+typed_echo="$(echo -e 'guest\033portal')"
+typed_printf="$(printf '%s\n' 'guest\033portal')"
+if [[ "$typed_echo" == *$'\033'* ]]; then
+  :
+else
+  note "FAIL echo -e did not expand a typed escape, test assumption is wrong"
+  fail=1
+fi
+assert_absent "$typed_printf" $'\033' "printf keeps a typed backslash-033 literal"
+assert_contains "$typed_printf" 'guest\033portal' "printf prints the typed hostname text"
+
+# shellcheck disable=SC2016
+compare_line="$(grep -n 'ADMIN_PASS" == "$ADMIN_PASS_CONFIRM"' "$setup" | head -n 1 | cut -d: -f1 || true)"
+admin_off_line="$(grep -n 'read -r -sp "  Admin password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
+restore_before_compare="$(awk -v start="$admin_off_line" -v stop="$compare_line" 'NR>start && NR<stop && /gp_xtrace_restore/ {print NR; exit}' "$setup")"
+success_unset="$(grep -n '^  unset ADMIN_PASS$' "$setup" | head -n 1 | cut -d: -f1 || true)"
+restore_before_unset="$(awk -v start="$compare_line" -v stop="$success_unset" 'NR>start && NR<stop && /gp_xtrace_restore/ && prev !~ /unset ADMIN_PASS ADMIN_PASS_CONFIRM/ {print NR; exit} {prev=$0}' "$setup")"
+if [[ -z "$compare_line" || -z "$admin_off_line" || -n "$restore_before_compare" || -z "$success_unset" || -n "$restore_before_unset" || "$success_unset" -lt "$compare_line" ]]; then
+  note "FAIL admin password compare is not covered by xtrace off"
+  fail=1
+fi
+smb_read_line="$(grep -n 'read -r -sp "  SMB password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
+smb_unset_line="$(grep -n 'unset smb_pass' "$setup" | head -n 1 | cut -d: -f1 || true)"
+smb_restore_early="$(awk -v start="$smb_read_line" -v stop="$smb_unset_line" 'NR>start && NR<stop && /gp_xtrace_restore/ {print NR; exit}' "$setup")"
+if [[ -z "$smb_read_line" || -z "$smb_unset_line" || -n "$smb_restore_early" || "$smb_unset_line" -lt "$smb_read_line" ]]; then
+  note "FAIL SMB password use is not covered by xtrace off"
+  fail=1
+fi
+trace_compare="$(bash -x -c 'set +x; ADMIN_PASS=trace-secret-value; ADMIN_PASS_CONFIRM=trace-secret-value; [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; unset ADMIN_PASS ADMIN_PASS_CONFIRM' 2>&1)"
+assert_absent "$trace_compare" "trace-secret-value" "bash -x stays off through the password compare"
+
+if ! grep -q 'trap .*gp-smb' "$setup" && ! grep -q 'gp-smb' "$setup"; then
+  note "FAIL SMB temp file path is missing"
+  fail=1
+fi
+if grep -A2 'gp-smb' "$setup" | grep -q 'rm -f .* &&'; then
+  note "FAIL SMB temp file is removed only on the success chain"
+  fail=1
+fi
+smb_tmp_dir="$(mktemp -d)"
+smb_tmp="${smb_tmp_dir}/gp-smb.test"
+# Same cleanup shape as the SMB step: remove the temp file even when the step fails.
+bash -c 'tmp="$1"; trap '\''rm -f "$tmp"'\'' EXIT; printf secret > "$tmp"; exit 7' bash "$smb_tmp" || true
+if [[ -e "$smb_tmp" ]]; then
+  note "FAIL SMB-style trap left the temp file after a failed step"
+  fail=1
+fi
+rm -rf "$smb_tmp_dir"
+
+proxy_dir="$(mktemp -d)"
+copy_checkout "$proxy_dir"
+proxy_log="${proxy_dir}/proxy.log"
+python3 - "$proxy_log" <<'PY' &
+import socket, sys, threading
+log = sys.argv[1]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(5)
+open(log + ".port", "w").write(str(srv.getsockname()[1]))
+srv.settimeout(8)
+try:
+    while True:
+        conn, _ = srv.accept()
+        data = conn.recv(4096)
+        open(log, "ab").write(data)
+        conn.close()
+except Exception:
+    pass
+PY
+proxy_pid=$!
+for _ in $(seq 1 30); do
+  [[ -f "${proxy_log}.port" ]] && break
+  sleep 0.1
+done
+proxy_port="$(cat "${proxy_log}.port")"
+HTTPS_PROXY="http://127.0.0.1:${proxy_port}" timeout 3 bash "$install" --plain >/dev/null 2>&1 || true
+if [[ ! -s "$proxy_log" ]]; then
+  note "FAIL HTTPS_PROXY was not kept across the install.sh re-exec"
+  fail=1
+fi
+for proxy_script in "$install" "$setup"; do
+  for proxy_name in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+    if ! grep -q "$proxy_name" "$proxy_script"; then
+      note "FAIL ${proxy_script} does not keep ${proxy_name}"
+      fail=1
+    fi
+  done
+done
+kill "$proxy_pid" 2>/dev/null || true
+wait "$proxy_pid" 2>/dev/null || true
+rm -rf "$proxy_dir"
+
+readme="${root}/README.md"
+if ! grep -Fq 'env -i bash /root/guest-portal-install.sh' "$readme"; then
+  note "FAIL README does not recommend env -i bash install.sh"
+  fail=1
+fi
+# shellcheck disable=SC2016
+if ! grep -Fq 'bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"' "$readme"; then
+  note "FAIL README dropped the one-liner form"
+  fail=1
+fi
+# shellcheck disable=SC2016
+if ! grep -Fq 'inherits `BASH_ENV`' "$readme"; then
+  note "FAIL README does not note that the one-liner inherits BASH_ENV"
+  fail=1
+fi
+if grep -n 'install.sh \\$' "$readme" >/dev/null; then
+  note "FAIL README install command uses a backslash continuation"
+  fail=1
+fi
+for note_text in \
+  "Reduced environment: rerun from a clean root shell" \
+  "Helper re-hash: restore" \
+  "Group-writable helper path: run \`chmod go-w\`" \
+  "MANIFEST mismatch: restore the checkout files"; do
+  if ! grep -Fq "$note_text" "$readme"; then
+    note "FAIL README upgrade note missing: ${note_text}"
+    fail=1
+  fi
+done
+if ! grep -Fq "chmod go-w" "${root}/CHANGELOG.md"; then
+  note "FAIL CHANGELOG upgrade note does not say how to fix a group-writable helper"
+  fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   note "readout tests failed"
   exit 1

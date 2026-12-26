@@ -11,9 +11,9 @@ Files the admin command installs or reads for version 1.4.3. Sizes are bytes. SH
 | `scripts/motd/guest-portal-profile.sh` | 1307 | `ff6c674d52322be888f0c96938b8273d139fcfdbc536d908e7cb97606f946627` |
 | `scripts/setup-container.sh` | 19785 | `835e83569e08e7902b47dd9ce4c39900c7e78bdfd604c29575dc9bf29e5fa4f3` |
 | `scripts/setup-prompts.sh` | 24677 | `2693433373c543bc427954f04d27ffd848a47889ebe1b6f57f92e6782add736c` |
-| `scripts/lib/readout.sh` | 20055 | `6c658552eb7cf9a313118ef3412973b1b5119c3eff25b91aed7258381c1ee435` |
-| `setup.sh` | 56076 | `9e9423860c92dcdf28e557194a0639066b8bfc189c40df01540e662bbff93c3b` |
+| `scripts/lib/readout.sh` | 20602 | `b3b9c8dad8935e82269f3a23f3009bd16efe8b67e06acc4c25e49d8d960da541` |
+| `setup.sh` | 58048 | `83feeff38207d5f38049e22ba1527c0f0e70b26897823f57cb8ce70d2faa3dd4` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
-| `README.md` | 19501 | `0c0e2812c79601f56f64ca1e2b57b7e70f717e3239aa1666141d339b7a622ae3` |
-| `CHANGELOG.md` | 34570 | `545a17b1bb43211dd7824610aee9c03d4c6ae527443d7e4e838b8eb527a6a631` |
+| `README.md` | 20864 | `f7db5ace3c5fab2072c7ef89a5346841b14867eddff34246bb1284298787aead` |
+| `CHANGELOG.md` | 35348 | `a88ae0786e845578893e083e3272575d044e6f3820d9832e98ad1f815465beaa` |
 | `DEPLOY.md` | 19114 | `9f633ad36c0a221d5769ec826381a9a1a3282459518127d2aaa3d0d51d1184b0` |

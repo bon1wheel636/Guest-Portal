@@ -23,20 +23,32 @@ if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
     case "$_gp_src" in
       /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
       *)
-        exec /usr/bin/env -i \
-          PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-          HOME="${HOME:-/root}" \
-          TERM="${TERM:-dumb}" \
-          LANG="${LANG:-C.UTF-8}" \
-          USER="${USER:-root}" \
-          ${GUEST_PORTAL_REPO+GUEST_PORTAL_REPO="$GUEST_PORTAL_REPO"} \
-          ${GUEST_PORTAL_BRANCH+GUEST_PORTAL_BRANCH="$GUEST_PORTAL_BRANCH"} \
-          ${GUEST_PORTAL_RAW_BASE+GUEST_PORTAL_RAW_BASE="$GUEST_PORTAL_RAW_BASE"} \
-          ${GUEST_PORTAL_INSTALL_TEST+GUEST_PORTAL_INSTALL_TEST="$GUEST_PORTAL_INSTALL_TEST"} \
-          ${GUEST_PORTAL_TEST_DIR+GUEST_PORTAL_TEST_DIR="$GUEST_PORTAL_TEST_DIR"} \
-          ${NO_COLOR+NO_COLOR="$NO_COLOR"} \
-          GP_INSTALLER_CLEAN=1 \
-          /bin/bash --noprofile --norc "$_gp_src" "$@"
+        _gp_env=(
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          HOME="${HOME:-/root}"
+          TERM="${TERM:-dumb}"
+          LANG="${LANG:-C.UTF-8}"
+          USER="${USER:-root}"
+          GP_INSTALLER_CLEAN=1
+        )
+        [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
+        [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
+        [[ -n "${GUEST_PORTAL_RAW_BASE+x}" ]] && _gp_env+=("GUEST_PORTAL_RAW_BASE=${GUEST_PORTAL_RAW_BASE}")
+        [[ -n "${GUEST_PORTAL_INSTALL_TEST+x}" ]] && _gp_env+=("GUEST_PORTAL_INSTALL_TEST=${GUEST_PORTAL_INSTALL_TEST}")
+        [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
+        [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
+        # Brackets are literal here. A backslash-escaped ] ends the class in bash.
+        _gp_proxy_re='^[][A-Za-z0-9._~:/?#@!$&'\''()*+,;=% -]+$'
+        for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+          if [[ -n "${!_gp_proxy+x}" ]]; then
+            _gp_proxy_val="${!_gp_proxy}"
+            if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
+              && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
+              _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
+            fi
+          fi
+        done
+        exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_src" "$@"
         ;;
     esac
   fi
