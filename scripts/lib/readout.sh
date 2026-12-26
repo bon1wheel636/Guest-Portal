@@ -549,7 +549,7 @@ readout_demo() {
   READOUT_TIMEZONE="host"
   READOUT_VERBOSE="off"
   readout_settings_block
-  readout_setting "" "Admin password" "$(readout_mask_secret "")"
+  readout_setting "" "Admin password" "pending"
   readout_creating "a Guest Portal LXC"
 
   readout_validated "Storage local-lvm (lvmthin): 80 GiB free, 20 GiB used"

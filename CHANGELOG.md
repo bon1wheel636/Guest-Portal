@@ -6,16 +6,7 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
-## [1.4.1] - 2026-12-26
-
-Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct create` flags, and prints a standard LXC build readout.
-
 ### Changed
-- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints a Guest Portal figlet banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps. Banner art comes from `READOUT_BANNER_ART` so the helper does not carry another product's name.
-- `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
-- Secrets are never written by the readout. The admin password and SMB password are shown only as `set` or `not set`.
-- `install.sh` downloads `setup.sh` and `scripts/lib/readout.sh` together so the curl bootstrap still works without git on the Proxmox host.
-- Runtime values still come from the installer prompts. DHCP stays the default, with optional static addressing. The untracked `settings.local` file is unchanged. README samples use placeholders only (`example.com`, RFC 5737 addresses, `<ctid>`).
 - Guest Smart Home opens `/guest/home` on the portal hostname instead of the stored Home Assistant URL. That page proxies only the assigned dashboard, keeps kiosk on, and sends History, Map, and other Home Assistant UI paths back to the room dashboard. The real dashboard address stays in admin room settings and is not sent to the guest browser.
 - UniFi hotspot landing is the external portal redirect (`/guest/s/<site>/` to registration). Hotspot password or voucher success URLs authorize the phone first, and iOS and Android then close the temporary captive browser before a guest can open the page. Live hostnames and VLAN addresses stay in the gitignored site note.
 - UniFi and Home Assistant setup notes now match Network 10.6 on UniFi OS 5.1 and Home Assistant Core 2026.10: external portal pre-authorization to the reverse proxy only, local dashboard links, and guest-only Kiosk Mode. Live hostnames and VLAN addresses stay in the gitignored site note.
@@ -140,6 +131,21 @@ Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct 
 - `updateguest` now discards local changes to installer scripts before `git pull`, avoiding failures after curl bootstrap downloads into the repo checkout.
 - Installer script cleanup before `git pull` now skips files not yet tracked in the current checkout and removes untracked bootstrap copies that would block the update.
 - Rebuild install now preserves uploaded photos when requested, fixes app checkout ownership before `npm install`, and reports clone/install failures clearly.
+
+---
+
+## [1.4.1] - 2026-12-26
+
+Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct create` flags, and prints a standard LXC build readout.
+
+### Changed
+- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints a Guest Portal figlet banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps. Banner art comes from `READOUT_BANNER_ART` so the helper does not carry another product's name.
+- `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
+- Secrets are never written by the readout. The first summary shows the admin password as `pending`. After that prompt, the admin password and SMB password are shown only as `set` or `not set`.
+- `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it refuses to run setup.sh if a SHA-256 is missing or does not match.
+- `setup.sh` loads that helper only from the real directory that holds the script (`BASH_SOURCE` and `readlink -f`). It does not source a helper from the caller's working directory, `/dev/fd`, or a pipe, and a lone piped `setup.sh` stops and tells the user to use `install.sh` or a git checkout. The `v1.4.0` bootstrap pin does not contain the helper, so it is not downloaded from that ref.
+- The Local settings/defaults line checks whether `/var/lib/guest-portal/settings.local` exists as a regular file.
+- Runtime values still come from the installer prompts. DHCP stays the default, with optional static addressing. The untracked `settings.local` file is unchanged. README samples use placeholders only (`example.com`, RFC 5737 addresses, `<ctid>`).
 
 ---
 

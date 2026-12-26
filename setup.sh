@@ -186,35 +186,40 @@ install_updateguest_command() {
 }
 
 resolve_script_dir() {
-  local source="${BASH_SOURCE[0]}"
-  if [[ -n "$source" && -f "$source" ]]; then
-    cd "$(dirname "$source")" && pwd
-    return 0
-  fi
-  return 1
+  local source="${BASH_SOURCE[0]:-}"
+  local real=""
+  # A pipe, stdin, or process substitution is not a checkout. /dev/fd
+  # paths can look like files, so reject them before readlink.
+  [[ -n "$source" ]] || return 1
+  case "$source" in
+    /dev/fd/*|/proc/*/fd/*|/dev/stdin|-) return 1 ;;
+  esac
+  [[ -f "$source" ]] || return 1
+  real="$(readlink -f "$source" 2>/dev/null || true)"
+  [[ -n "$real" && -f "$real" ]] || return 1
+  case "$real" in
+    /dev/fd/*|/proc/*/fd/*|/dev/stdin) return 1 ;;
+  esac
+  dirname "$real"
 }
 
-# Load the shared LXC build readout helper. A git checkout has it next to
-# this script. A curl of setup.sh alone downloads the pinned copy.
+# Load the shared LXC build readout helper from the real directory that
+# holds this script. A git checkout and install.sh both place the helper
+# there. Never source a helper from the caller's working directory, and
+# never download one: setup.sh runs as root, the v1.4.0 pin does not
+# contain this file, and unverified remote code must not be sourced.
+# A piped or process-substituted setup.sh must use install.sh instead.
 gp_load_readout() {
-  local script_dir="" candidate="" tmp=""
+  local script_dir="" candidate=""
   if script_dir="$(resolve_script_dir)"; then
     candidate="${script_dir}/scripts/lib/readout.sh"
-    if [[ -f "$candidate" ]]; then
+    if [[ -f "$candidate" && ! -L "$candidate" ]]; then
       gp_readout_lib="$candidate"
     fi
   fi
-  if [[ -z "${gp_readout_lib:-}" && -f "./scripts/lib/readout.sh" ]]; then
-    gp_readout_lib="$(pwd)/scripts/lib/readout.sh"
-  fi
   if [[ -z "${gp_readout_lib:-}" ]]; then
-    tmp="$(mktemp)"
-    if curl -fsSL "${var_repo_raw}/scripts/lib/readout.sh" -o "$tmp"; then
-      gp_readout_lib="$tmp"
-    else
-      msg_error "Missing scripts/lib/readout.sh"
-      exit 1
-    fi
+    msg_error "Missing scripts/lib/readout.sh next to setup.sh. Use install.sh or a git checkout."
+    exit 1
   fi
   # shellcheck source=scripts/lib/readout.sh
   # shellcheck disable=SC1091
@@ -338,7 +343,21 @@ gp_print_build_readout() {
     readout_setting "" "DNS" "$CT_DNS"
   fi
   readout_setting "" "Storage" "$storage_label"
-  readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
+  # The admin password is asked later. Do not claim it is unset yet.
+  readout_setting "" "Admin password" "pending"
+}
+
+gp_local_settings_line() {
+  local path="/var/lib/guest-portal/settings.local"
+  if [[ -L "$path" ]]; then
+    readout_fail "Local settings/defaults: ${path} is a symlink"
+  elif [[ -f "$path" ]]; then
+    readout_validated "Local settings/defaults: present"
+  elif [[ -e "$path" ]]; then
+    readout_fail "Local settings/defaults: ${path} is not a regular file"
+  else
+    readout_validated "Local settings/defaults: not saved on this host"
+  fi
 }
 
 gp_print_validation_lines() {
@@ -349,7 +368,7 @@ gp_print_validation_lines() {
     readout_fail "Storage ${storage_line}"
   fi
   readout_validated "Template present and valid: ${var_os_template}"
-  readout_validated "Local settings/defaults: not saved on this host"
+  gp_local_settings_line
 }
 
 gp_load_readout
@@ -938,6 +957,8 @@ if [[ "$admin_choice" == "1" ]]; then
   ")
   msg_ok "Admin credentials configured (${ADMIN_USER})"
   readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
+else
+  readout_setting "" "Admin password" "$(readout_mask_secret "")"
 fi
 
 # ─── Write Config Files ────────────────────────────────────────────────────

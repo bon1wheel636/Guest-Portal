@@ -80,7 +80,7 @@ CPU cores: 1
 RAM: 512 MiB
 Bridge: vmbr0
 IPv4: dhcp
-Admin password: not set
+Admin password: pending
 
 Creating a Guest Portal LXC using the above settings
 
@@ -91,7 +91,7 @@ Creating a Guest Portal LXC using the above settings
 [ok] Created LXC container <ctid>
 ```
 
-A static address in that readout would show as `192.0.2.10/24`. Passwords are `set` or `not set`. `install.sh` downloads `setup.sh` and `scripts/lib/readout.sh`. From a git checkout, keep `scripts/lib/readout.sh` next to the installer.
+A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it refuses to run if a SHA-256 does not match. From a git checkout, keep `scripts/lib/readout.sh` next to the installer. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
 

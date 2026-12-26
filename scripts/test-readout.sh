@@ -84,7 +84,8 @@ assert_contains "$plain_out" "Bridge: vmbr0" "plain bridge"
 assert_contains "$plain_out" "IPv4: dhcp" "plain ipv4"
 assert_contains "$plain_out" "IPv6: off" "plain ipv6"
 assert_contains "$plain_out" "Nesting: enabled" "plain nesting"
-assert_contains "$plain_out" "Admin password: not set" "plain admin mask"
+assert_contains "$plain_out" "Admin password: pending" "plain admin password pending"
+assert_absent "$plain_out" "Admin password: not set" "plain admin password is not claimed unset yet"
 assert_contains "$plain_out" "Creating a Guest Portal LXC using the above settings" "plain creating"
 assert_contains "$plain_out" "[ok] Storage local-lvm (lvmthin): 80 GiB free, 20 GiB used" "plain storage"
 assert_contains "$plain_out" "[ok] Template present and valid:" "plain template"
@@ -260,6 +261,189 @@ if ! grep -q 'scripts/lib/readout.sh' "$install"; then
   note "FAIL install.sh does not download the readout helper"
   fail=1
 fi
+if grep -Fq 'f "./scripts/lib/readout.sh"' "$setup"; then
+  note "FAIL setup.sh still loads the helper from the current directory"
+  fail=1
+fi
+if grep -q 'var_repo_raw}/scripts/lib/readout.sh' "$setup"; then
+  note "FAIL setup.sh still downloads the helper from the bootstrap pin"
+  fail=1
+fi
+
+# A planted helper in the caller directory must not be sourced. The
+# installer runs as root, so cwd is not a trusted helper location.
+plant="$(mktemp -d)"
+mkdir -p "${plant}/scripts/lib"
+cat > "${plant}/scripts/lib/readout.sh" <<'EOF'
+printf 'PLANTED_READOUT_HELPER\n'
+readout_init() { :; }
+EOF
+plant_out=""
+if ! plant_out="$(cd "$plant" && TERM=xterm bash "$setup" --plain 2>&1)"; then
+  :
+fi
+if [[ "$plant_out" == *"PLANTED_READOUT_HELPER"* ]]; then
+  note "FAIL setup.sh sourced a planted helper from the current directory"
+  fail=1
+fi
+if [[ "$plant_out" != *"Guest Portal"* ]]; then
+  note "FAIL checkout setup.sh did not load the helper next to the script"
+  fail=1
+fi
+
+# Piped setup.sh has no script directory. It must refuse, even when the
+# caller directory contains a planted helper.
+piped_out=""
+if ! piped_out="$(cd "$plant" && TERM=xterm bash -s -- --plain < "$setup" 2>&1)"; then
+  :
+fi
+if [[ "$piped_out" == *"PLANTED_READOUT_HELPER"* ]]; then
+  note "FAIL piped setup.sh sourced a planted helper from the current directory"
+  fail=1
+fi
+if [[ "$piped_out" != *"Use install.sh or a git checkout"* ]]; then
+  note "FAIL piped setup.sh did not tell the user to use install.sh or a git checkout"
+  fail=1
+fi
+procsub_out=""
+if ! procsub_out="$(cd "$plant" && TERM=xterm bash <(cat "$setup") --plain 2>&1)"; then
+  :
+fi
+if [[ "$procsub_out" == *"PLANTED_READOUT_HELPER"* ]]; then
+  note "FAIL process-substituted setup.sh sourced a planted helper from the current directory"
+  fail=1
+fi
+if [[ "$procsub_out" != *"Use install.sh or a git checkout"* ]]; then
+  note "FAIL process-substituted setup.sh did not tell the user to use install.sh or a git checkout"
+  fail=1
+fi
+rm -rf "$plant"
+
+# Password and settings readout states.
+assert_contains "$plain_out" "Admin password: pending" "demo password is pending before the prompt"
+settings_dir="$(mktemp -d)"
+settings_src="$(awk '/^gp_local_settings_line\(\)/,/^gp_print_validation_lines\(\)/ {if ($0 ~ /^gp_print_validation_lines/) exit; print}' "$setup")"
+if [[ -z "$settings_src" ]]; then
+  note "FAIL could not extract gp_local_settings_line"
+  fail=1
+else
+  missing_src="${settings_src//\/var\/lib\/guest-portal\/settings.local/${settings_dir}/missing.local}"
+  missing_out="$(
+    bash -c 'set -euo pipefail; source "$1"; readout_init --plain; eval "$2"; gp_local_settings_line' \
+      bash "$readout" "$missing_src"
+  )"
+  if [[ "$missing_out" != *"[ok] Local settings/defaults: not saved on this host"* ]]; then
+    note "FAIL missing settings file: ${missing_out}"
+    fail=1
+  fi
+  printf 'GUEST_PORTAL_DIR=/opt/guest-portal\n' > "${settings_dir}/settings.local"
+  present_src="${settings_src//\/var\/lib\/guest-portal\/settings.local/${settings_dir}/settings.local}"
+  present_out="$(
+    bash -c 'set -euo pipefail; source "$1"; readout_init --plain; eval "$2"; gp_local_settings_line' \
+      bash "$readout" "$present_src"
+  )"
+  if [[ "$present_out" != *"[ok] Local settings/defaults: present"* ]]; then
+    note "FAIL present settings file: ${present_out}"
+    fail=1
+  fi
+  ln -s "${settings_dir}/settings.local" "${settings_dir}/settings.link"
+  link_src="${settings_src//\/var\/lib\/guest-portal\/settings.local/${settings_dir}/settings.link}"
+  link_out="$(
+    bash -c 'set -euo pipefail; source "$1"; readout_init --plain; eval "$2"; gp_local_settings_line' \
+      bash "$readout" "$link_src"
+  )"
+  if [[ "$link_out" != *"[fail] Local settings/defaults:"* || "$link_out" != *"symlink"* ]]; then
+    note "FAIL symlink settings file: ${link_out}"
+    fail=1
+  fi
+fi
+# After the prompt, the installer prints set or not set, never the secret.
+after_src="$(grep -n 'Admin password' "$setup" || true)"
+if [[ "$after_src" != *"readout_mask_secret"* ]]; then
+  note "FAIL setup.sh does not mask the admin password after the prompt"
+  fail=1
+fi
+if ! grep -Fq 'readout_setting "" "Admin password" "pending"' "$setup"; then
+  note "FAIL first readout does not show the admin password as pending"
+  fail=1
+fi
+rm -rf "$settings_dir"
+
+# install.sh must abort when a downloaded SHA-256 does not match MANIFEST.md.
+serve="$(mktemp -d)"
+mkdir -p "${serve}/scripts/lib"
+cp "$setup" "${serve}/setup.sh"
+cp "$readout" "${serve}/scripts/lib/readout.sh"
+cp "${root}/MANIFEST.md" "${serve}/MANIFEST.md"
+# Corrupt the helper after the manifest was copied from the repo. The
+# working tree MANIFEST may be stale until the end of this change, so
+# write a matching manifest for the served files, then mismatch one hash.
+python3 - "$serve" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for rel in ("setup.sh", "scripts/lib/readout.sh"):
+    data = (root / rel).read_bytes()
+    rows.append(f"| `{rel}` | {len(data)} | `{hashlib.sha256(data).hexdigest()}` |")
+(root / "MANIFEST.md").write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
+)
+PY
+port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$serve" >/dev/null 2>&1 &
+serve_pid=$!
+ready=0
+for _ in $(seq 1 30); do
+  if curl -sf "http://127.0.0.1:${port}/MANIFEST.md" >/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$ready" != "1" ]]; then
+  note "FAIL local manifest server did not start"
+  fail=1
+else
+  printf '\n# tampered\n' >> "${serve}/scripts/lib/readout.sh"
+  mismatch_rc=0
+  mismatch_out="$(GUEST_PORTAL_RAW_BASE="http://127.0.0.1:${port}" bash "$install" --plain 2>&1)" || mismatch_rc=$?
+  if [[ "$mismatch_rc" -eq 0 ]]; then
+    note "FAIL checksum mismatch did not abort install.sh"
+    fail=1
+  fi
+  if [[ "$mismatch_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+    note "FAIL checksum mismatch message: ${mismatch_out}"
+    fail=1
+  fi
+  # Restore the helper, then drop its manifest entry.
+  cp "$readout" "${serve}/scripts/lib/readout.sh"
+  python3 - "${serve}/MANIFEST.md" <<'PY'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n| `setup.sh` | 1 | `00` |\n"
+)
+PY
+  missing_rc=0
+  missing_manifest_out="$(GUEST_PORTAL_RAW_BASE="http://127.0.0.1:${port}" bash "$install" --plain 2>&1)" || missing_rc=$?
+  if [[ "$missing_rc" -eq 0 ]]; then
+    note "FAIL missing MANIFEST entry did not abort install.sh"
+    fail=1
+  fi
+  if [[ "$missing_manifest_out" != *"does not match MANIFEST.md"* && "$missing_manifest_out" != *"missing from MANIFEST.md"* ]]; then
+    note "FAIL missing MANIFEST entry message: ${missing_manifest_out}"
+    fail=1
+  fi
+fi
+kill "$serve_pid" 2>/dev/null || true
+wait "$serve_pid" 2>/dev/null || true
+rm -rf "$serve"
 
 # ERR trap from setup.sh must keep the original exit status.
 trap_src="$(awk '/^gp_readout_on_err\(\)/,/^gp_commit_pair\(\)/ {if ($0 ~ /^gp_commit_pair/) exit; print}' "$setup")"
