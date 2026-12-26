@@ -45,11 +45,32 @@ builtin unset BASH_ENV ENV
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
+# Keep proxy settings only when they match the same character check setup.sh uses.
+# Invalid values are dropped before curl runs, and they are not passed to setup.
+gp_setup_env=(
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  HOME="${HOME:-/root}"
+  TERM="${TERM:-dumb}"
+)
+gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
+for gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+  if [[ -n "${!gp_proxy+x}" ]]; then
+    gp_proxy_val="${!gp_proxy}"
+    if [[ "${gp_proxy_val}" != *[$'\001'-$'\037'$'\177']* ]] \
+      && [[ "${gp_proxy_val}" =~ ${gp_proxy_re} ]]; then
+      gp_setup_env+=("${gp_proxy}=${gp_proxy_val}")
+    else
+      builtin printf '%s\n' "Warning: ignoring ${gp_proxy}; the value is not a plain proxy setting." >&2
+      builtin unset "${gp_proxy}"
+    fi
+  fi
+done
+
 # Pinned release asset. Update the URL and SHA-256 together when the tarball changes.
 # The release must upload this exact file, built by scripts/build-release-tarball.sh.
 GP_RELEASE_TAG="v1.5.0"
 GP_TARBALL_URL="https://github.com/bon1wheel636/Guest-Portal/releases/download/${GP_RELEASE_TAG}/Guest-Portal-${GP_RELEASE_TAG}.tar.gz"
-GP_TARBALL_SHA256="3c2c78c17722bf0ef581c254ba7cd3ba8feb087e1684f4488972d7ddea478e51"
+GP_TARBALL_SHA256="c2aa99c0f894cd617277c8983dae24b31c8b5cbbdc7b1678500e4e3c2f437c32"
 
 gp_workdir=""
 
@@ -154,10 +175,7 @@ if [[ "${gp_got_hash}" == "${GP_TARBALL_SHA256}" ]]; then
   # bytes, including unread curl | bash input, cannot become answers.
   # env -i drops BASH_ENV, ENV, and exported functions.
   gp_rc=0
-  /usr/bin/env -i \
-    PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-    HOME="${HOME:-/root}" \
-    TERM="${TERM:-dumb}" \
+  /usr/bin/env -i "${gp_setup_env[@]}" \
     /usr/bin/bash --noprofile --norc "${gp_setup}" "$@" </dev/null || gp_rc=$?
 
   if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then

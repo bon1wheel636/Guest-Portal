@@ -782,6 +782,32 @@ kill "$proxy_pid" 2>/dev/null || true
 wait "$proxy_pid" 2>/dev/null || true
 rm -rf "$proxy_dir"
 
+# A valid proxy reaches the extracted setup. An invalid one is dropped.
+proxy_setup="$(mktemp)"
+cat > "$proxy_setup" <<'EOF'
+#!/usr/bin/env bash
+printf 'PROXY_SEEN:%s\n' "${HTTPS_PROXY-unset}"
+EOF
+proxy_tar="$(mktemp)"
+make_fixture_tarball "$proxy_tar" "$proxy_setup"
+proxy_hash="$(sha256sum -- "$proxy_tar")"
+proxy_hash="${proxy_hash%% *}"
+proxy_ok_out="$(HTTPS_PROXY='http://127.0.0.1:9' GUEST_PORTAL_INSTALL_TEST=1 GP_INSTALL_TARBALL="$proxy_tar" GP_INSTALL_TARBALL_SHA256="$proxy_hash" bash "$install" --plain 2>&1)" || true
+if [[ "$proxy_ok_out" != *"PROXY_SEEN:http://127.0.0.1:9"* ]]; then
+  note "FAIL valid HTTPS_PROXY did not reach setup: ${proxy_ok_out}"
+  fail=1
+fi
+proxy_bad_out="$(HTTPS_PROXY='http://127.0.0.1:9;id' GUEST_PORTAL_INSTALL_TEST=1 GP_INSTALL_TARBALL="$proxy_tar" GP_INSTALL_TARBALL_SHA256="$proxy_hash" bash "$install" --plain 2>&1)" || true
+if [[ "$proxy_bad_out" != *"ignoring HTTPS_PROXY"* || "$proxy_bad_out" != *"PROXY_SEEN:unset"* || "$proxy_bad_out" == *"PROXY_SEEN:http://127.0.0.1:9;id"* ]]; then
+  note "FAIL invalid HTTPS_PROXY was not rejected: ${proxy_bad_out}"
+  fail=1
+fi
+rm -f "$proxy_setup" "$proxy_tar"
+if ! grep -q 'clear || true' "$setup"; then
+  note "FAIL setup.sh clear can abort when TERM=dumb and no terminal is available"
+  fail=1
+fi
+
 readme="${root}/README.md"
 # shellcheck disable=SC2016
 if ! grep -Fq 'curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh | bash' "$readme"; then
@@ -823,6 +849,10 @@ fi
 # shellcheck disable=SC2016
 if ! grep -Fq 'inherits `BASH_ENV`' "$deploy"; then
   note "FAIL DEPLOY.md does not note that the one-liner inherits BASH_ENV"
+  fail=1
+fi
+if grep -Fq 'guest-portal/main/install.sh' "$deploy" || grep -Fq 'a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4' "$deploy"; then
+  note "FAIL DEPLOY.md still points at main or the old install.sh hash"
   fail=1
 fi
 if ! grep -Fq 'set the proxy variables' "$deploy" && ! grep -Fq 'proxy variables set' "$deploy"; then

@@ -74,7 +74,7 @@ bash install.sh --dry-run
 bash install.sh --update <ctid>
 ```
 
-`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. The steps are in [RELEASING.md](RELEASING.md). It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer.
+`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. The steps are in [RELEASING.md](RELEASING.md). It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer. `install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when the value passes the same character check `setup.sh` uses, and it warns and drops a value that fails.
 
 ### Security notes
 
@@ -109,7 +109,7 @@ Creating a Guest Portal LXC using the above settings
 
 A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. Printed hostnames, bridges, addresses, DNS, and version strings drop C0 controls, DEL, and UTF-8 C1 sequences, and they keep valid multibyte characters such as À.
 
-Upgrade notes, if a checkout fails after this installer lands on main:
+Upgrade notes, if a checkout fails after this installer is published:
 
 - Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
 - Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.

@@ -13,36 +13,36 @@ Choose one of the install paths below. **Git is not required on the Proxmox host
 Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. The preferred form downloads the file, then starts it with a clean environment:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
 ```
 
-The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it. `install.sh` then copies that command to a temp file and re-execs it with `env -i`, keeping the validated proxy variables. Prefer the download-then-`env -i bash` form above:
+The one-liner still works, but it inherits `BASH_ENV` from the current shell before `install.sh` can clear it. Prefer the download-then-`env -i bash` form above.
 
-Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads `setup.sh` from the same tag and refuses to run it unless the SHA-256 matches `MANIFEST.md`.
+Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads the pinned `Guest-Portal-v1.5.0.tar.gz` release asset, checks that tarball SHA-256, and only then extracts and runs `setup.sh`.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
-echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
+echo "<sha256>  install.sh" | sha256sum -c -
 bash install.sh
 ```
 
 Preview the plan without making changes:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
 bash install.sh --dry-run
 ```
 
 Update an existing container from the host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 bash install.sh --update <ctid>
 ```
 
-`install.sh` and `setup.sh` keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+`install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. A value that fails that check is dropped with a warning. On a host that needs a proxy, set the proxy variables before starting the installer.
 
-Upgrade notes, if a checkout fails after this installer lands on main:
+Upgrade notes, if a checkout fails after this installer is published:
 
 - Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
 - Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.
@@ -51,7 +51,7 @@ Upgrade notes, if a checkout fails after this installer lands on main:
 
 The same install commands, proxy note, and upgrade notes are in the [README Proxmox setup section](README.md#proxmox-production-no-git-on-host).
 
-Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it stops if a SHA-256 is missing or does not match. A lone `setup.sh` needs that helper next to the script; it does not load one from the current directory. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
+Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads the pinned release tarball and stops if the SHA-256 is missing or does not match. It then runs the extracted `setup.sh` with stdin closed. A lone `setup.sh` needs `scripts/lib/readout.sh` next to the script; it does not load one from the current directory. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
 
 ### Path B — Manual LXC, then setup inside the container
 
@@ -231,9 +231,9 @@ If that command prints an error, fix that issue before rerunning the installer.
 Use the remote installer with `--update`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
-echo "a214e649ca1b09dcb8fdc74a91f135629d0bd07a030784d3905446e779855fe4  install.sh" | sha256sum -c -
+echo "<sha256>  install.sh" | sha256sum -c -
 bash install.sh --update <ctid>
 ```
 

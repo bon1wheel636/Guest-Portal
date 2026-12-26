@@ -198,7 +198,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 header_info() {
-  clear
+  clear || true
   if declare -F readout_banner >/dev/null 2>&1; then
     readout_banner "Guest Portal"
   else
