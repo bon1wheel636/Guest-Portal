@@ -744,6 +744,24 @@ for proxy_script in "$install" "$setup"; do
       fail=1
     fi
   done
+  proxy_re="$(sed -n "s/^[[:space:]]*_gp_proxy_re='\\(.*\\)'$/\\1/p" "$proxy_script" | head -n 1)"
+  if [[ -z "$proxy_re" ]]; then
+    note "FAIL ${proxy_script} has no proxy allowlist"
+    fail=1
+  else
+    if [[ ! "http://127.0.0.1:${proxy_port}" =~ $proxy_re ]]; then
+      note "FAIL ${proxy_script} proxy allowlist rejects a plain proxy URL"
+      fail=1
+    fi
+    if [[ "http://127.0.0.1:${proxy_port}\$x" =~ $proxy_re ]]; then
+      note "FAIL ${proxy_script} proxy allowlist accepts a value containing \$"
+      fail=1
+    fi
+    if [[ "http://127.0.0.1:${proxy_port};id" =~ $proxy_re ]]; then
+      note "FAIL ${proxy_script} proxy allowlist accepts a value containing ;"
+      fail=1
+    fi
+  fi
 done
 kill "$proxy_pid" 2>/dev/null || true
 wait "$proxy_pid" 2>/dev/null || true
@@ -782,6 +800,35 @@ if ! grep -Fq "chmod go-w" "${root}/CHANGELOG.md"; then
   note "FAIL CHANGELOG upgrade note does not say how to fix a group-writable helper"
   fail=1
 fi
+
+deploy="${root}/DEPLOY.md"
+if ! grep -Fq 'env -i bash /root/guest-portal-install.sh' "$deploy"; then
+  note "FAIL DEPLOY.md does not recommend env -i bash install.sh"
+  fail=1
+fi
+# shellcheck disable=SC2016
+if ! grep -Fq 'inherits `BASH_ENV`' "$deploy"; then
+  note "FAIL DEPLOY.md does not note that the one-liner inherits BASH_ENV"
+  fail=1
+fi
+if ! grep -Fq 'set the proxy variables' "$deploy" && ! grep -Fq 'proxy variables set' "$deploy"; then
+  note "FAIL DEPLOY.md does not say to set proxy variables again"
+  fail=1
+fi
+if grep -n 'install.sh \\$' "$deploy" >/dev/null; then
+  note "FAIL DEPLOY.md install command uses a backslash continuation"
+  fail=1
+fi
+for note_text in \
+  "Reduced environment: rerun from a clean root shell" \
+  "Helper re-hash: restore" \
+  "Group-writable helper path: run \`chmod go-w\`" \
+  "MANIFEST mismatch: restore the checkout files"; do
+  if ! grep -Fq "$note_text" "$deploy"; then
+    note "FAIL DEPLOY.md upgrade note missing: ${note_text}"
+    fail=1
+  fi
+done
 
 if [[ "$fail" -ne 0 ]]; then
   note "readout tests failed"

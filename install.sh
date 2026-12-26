@@ -38,7 +38,7 @@ if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
         [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
         [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
         # Brackets are literal here. A backslash-escaped ] ends the class in bash.
-        _gp_proxy_re='^[][A-Za-z0-9._~:/?#@!$&'\''()*+,;=% -]+$'
+        _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
         for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
           if [[ -n "${!_gp_proxy+x}" ]]; then
             _gp_proxy_val="${!_gp_proxy}"

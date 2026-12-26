@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/inst
 curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
 ```
 
-`install.sh` and `setup.sh` re-exec with a reduced environment and keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value looks like a URL or host list and contains no control characters. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+`install.sh` and `setup.sh` re-exec with a reduced environment and keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`, and contains no control characters. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
 
 The installer prints a standard LXC build readout. Pass `--plain`, or set `NO_COLOR`, for logs. Sample output, with placeholders only:
 

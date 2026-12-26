@@ -12,8 +12,8 @@ Files the admin command installs or reads for version 1.4.3. Sizes are bytes. SH
 | `scripts/setup-container.sh` | 19785 | `835e83569e08e7902b47dd9ce4c39900c7e78bdfd604c29575dc9bf29e5fa4f3` |
 | `scripts/setup-prompts.sh` | 24677 | `2693433373c543bc427954f04d27ffd848a47889ebe1b6f57f92e6782add736c` |
 | `scripts/lib/readout.sh` | 20602 | `b3b9c8dad8935e82269f3a23f3009bd16efe8b67e06acc4c25e49d8d960da541` |
-| `setup.sh` | 58048 | `83feeff38207d5f38049e22ba1527c0f0e70b26897823f57cb8ce70d2faa3dd4` |
+| `setup.sh` | 58032 | `456997056e4731ff07754e9588b4ba68219fb4af08a551928961582df2e927a8` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
-| `README.md` | 20864 | `f7db5ace3c5fab2072c7ef89a5346841b14867eddff34246bb1284298787aead` |
-| `CHANGELOG.md` | 35348 | `a88ae0786e845578893e083e3272575d044e6f3820d9832e98ad1f815465beaa` |
-| `DEPLOY.md` | 19114 | `9f633ad36c0a221d5769ec826381a9a1a3282459518127d2aaa3d0d51d1184b0` |
+| `README.md` | 20920 | `7a30fabbfddd3f5252e8ef456d587283a41c82b0177649ddeac2b5ec2cac8f58` |
+| `CHANGELOG.md` | 35446 | `1d1401d71e37c8123ad4a8601958141dba1c724a9041f8b8b7dacec63d4a4a1c` |
+| `DEPLOY.md` | 20675 | `ab725d9bd6152f2d2ce448c8fee00f7621500c94e10ff1f56e2e45874ce58958` |
