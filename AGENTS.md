@@ -49,6 +49,7 @@ Track high-level items in [ROADMAP.md](ROADMAP.md) under **Sprint queue**.
 
 ### Lint / test / build
 - No linter is configured. `npm test` is a no-op stub (`echo "No tests configured"`).
+- `bash scripts/test-readout.sh` checks the LXC build readout helper with placeholder values and secret masking. `setup.sh` sources `scripts/lib/readout.sh`.
 - `bash test-suite.sh` is an HTTP integration suite that runs against an already-running server on port 3000.
 - Admin mutation tests require credentials:
   ```bash

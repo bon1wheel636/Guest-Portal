@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.1-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -63,6 +63,35 @@ Useful modes:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --dry-run
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --update <ctid>
 ```
+
+The installer prints a standard LXC build readout. Pass `--plain`, or set `NO_COLOR`, for logs. Sample output, with placeholders only:
+
+```
+Using Default Install on node pve.example.com
+PVE: pve-manager/9.0.0/placeholder  Kernel: 6.8.12-placeholder
+Engine commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+Scripts commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+OS/version: debian 13
+CT type: unprivileged
+CT ID: <ctid>
+Hostname: guest-portal
+Disk: 4 GB on local-lvm
+CPU cores: 1
+RAM: 512 MiB
+Bridge: vmbr0
+IPv4: dhcp
+Admin password: not set
+
+Creating a Guest Portal LXC using the above settings
+
+[ok] Storage local-lvm (lvmthin): 80 GiB free, 20 GiB used
+[ok] Template present and valid: local:vztmpl/debian-13-standard_placeholder_amd64.tar.zst
+[ok] Local settings/defaults: not saved on this host
+[..] Creating LXC container <ctid>
+[ok] Created LXC container <ctid>
+```
+
+A static address in that readout would show as `192.0.2.10/24`. Passwords are `set` or `not set`. `install.sh` downloads `setup.sh` and `scripts/lib/readout.sh`. From a git checkout, keep `scripts/lib/readout.sh` next to the installer.
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
 
@@ -152,6 +181,12 @@ The admin command and login message are covered without a running server:
 
 ```bash
 bash scripts/test-admin-cli.sh
+```
+
+The LXC build readout helper is covered with placeholder values only:
+
+```bash
+bash scripts/test-readout.sh
 ```
 
 ---

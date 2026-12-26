@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Exercise scripts/lib/readout.sh with fake placeholder values only.
+# No Proxmox host, no live settings file, and no secrets.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+readout="${root}/scripts/lib/readout.sh"
+fail=0
+
+note() {
+  printf '%s\n' "$*" >&2
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    note "FAIL ${label}: missing ${needle}"
+    fail=1
+  fi
+}
+
+assert_absent() {
+  local haystack="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    note "FAIL ${label}: found ${needle}"
+    fail=1
+  fi
+}
+
+assert_mask() {
+  local value="$1"
+  local expect="$2"
+  local label="$3"
+  local got
+  got="$(readout_mask_secret "$value")"
+  if [[ "$got" != "$expect" ]]; then
+    note "FAIL ${label}: expected ${expect}, got ${got}"
+    fail=1
+  fi
+  if [[ -n "$value" && "$got" == *"$value"* ]]; then
+    note "FAIL ${label}: mask leaked the secret"
+    fail=1
+  fi
+}
+
+plain_out="$(bash "$readout" --plain)"
+assert_contains "$plain_out" "Guest Portal" "plain banner name"
+assert_contains "$plain_out" "Using Default Install on node pve.example.com" "plain mode line"
+assert_contains "$plain_out" "PVE: pve-manager/9.0.0/placeholder  Kernel: 6.8.12-placeholder" "plain host line"
+assert_contains "$plain_out" "Engine commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" "plain engine sha"
+assert_contains "$plain_out" "Scripts commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" "plain scripts sha"
+assert_contains "$plain_out" "Script commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" "plain sha"
+assert_contains "$plain_out" "OS/version: debian 13" "plain os"
+assert_contains "$plain_out" "CT type: unprivileged" "plain type"
+assert_contains "$plain_out" "CT ID: <ctid>" "plain ctid"
+assert_contains "$plain_out" "Hostname: guest-portal" "plain hostname"
+assert_contains "$plain_out" "Disk: 4 GB on local-lvm" "plain disk"
+assert_contains "$plain_out" "CPU cores: 1" "plain cores"
+assert_contains "$plain_out" "RAM: 512 MiB" "plain ram"
+assert_contains "$plain_out" "Bridge: vmbr0" "plain bridge"
+assert_contains "$plain_out" "IPv4: dhcp" "plain ipv4"
+assert_contains "$plain_out" "IPv6: off" "plain ipv6"
+assert_contains "$plain_out" "Nesting: enabled" "plain nesting"
+assert_contains "$plain_out" "Admin password: not set" "plain admin mask"
+assert_contains "$plain_out" "Creating a Guest Portal LXC using the above settings" "plain creating"
+assert_contains "$plain_out" "[ok] Storage local-lvm (lvmthin): 80 GiB free, 20 GiB used" "plain storage"
+assert_contains "$plain_out" "[ok] Template present and valid:" "plain template"
+assert_contains "$plain_out" "[ok] Local settings/defaults: not saved on this host" "plain defaults"
+assert_contains "$plain_out" "[..] Creating LXC container <ctid>" "plain wait"
+assert_contains "$plain_out" "[ok] Created LXC container <ctid>" "plain created"
+assert_absent "$plain_out" "✔️" "plain has no check emoji"
+assert_absent "$plain_out" "⏳" "plain has no hourglass"
+assert_absent "$plain_out" $'\033[' "plain has no colour"
+
+nocolor_out="$(NO_COLOR=1 bash "$readout")"
+assert_contains "$nocolor_out" "[ok] Created LXC container <ctid>" "NO_COLOR uses plain marks"
+assert_absent "$nocolor_out" "✔️" "NO_COLOR has no check emoji"
+
+# Captured stdout is not a terminal, so plain mode turns on without --plain.
+nontty_out="$(env -u NO_COLOR bash "$readout")"
+assert_contains "$nontty_out" "[ok] Created LXC container <ctid>" "non-TTY uses plain marks"
+assert_absent "$nontty_out" "✔️" "non-TTY has no check emoji"
+assert_absent "$nontty_out" "⏳" "non-TTY has no hourglass"
+assert_absent "$nontty_out" $'\033[' "non-TTY has no colour"
+
+fancy_out="$(env -u NO_COLOR TERM=xterm READOUT_FORCE_FANCY=1 bash "$readout")"
+assert_contains "$fancy_out" "Using Default Install on node pve.example.com" "fancy mode line"
+assert_contains "$fancy_out" "💻 OS/version: debian 13" "fancy os icon"
+assert_contains "$fancy_out" "🆔 CT ID: <ctid>" "fancy id icon"
+assert_contains "$fancy_out" "✔️ Storage local-lvm" "fancy check"
+assert_contains "$fancy_out" "⏳ Creating LXC container <ctid>" "fancy wait"
+assert_contains "$fancy_out" "✔️ Created LXC container <ctid>" "fancy done"
+
+# Secret helper must never echo the value.
+# shellcheck source=lib/readout.sh
+# shellcheck disable=SC1091
+source "$readout"
+masked="$(readout_mask_secret "super-secret-api-key-value")"
+empty="$(readout_mask_secret "")"
+if [[ "$masked" != "set" ]]; then
+  note "FAIL mask set: ${masked}"
+  fail=1
+fi
+if [[ "$empty" != "not set" ]]; then
+  note "FAIL mask empty: ${empty}"
+  fail=1
+fi
+if [[ "$masked" == *"super-secret"* ]]; then
+  note "FAIL mask leaked the secret"
+  fail=1
+fi
+
+assert_mask "" "not set" "empty secret"
+assert_mask "x" "set" "short secret"
+assert_mask "ab" "set" "two-character secret"
+# shellcheck disable=SC2016
+assert_mask 'p@$$w0rd!&*()[]{}|;<>?' "set" "special-character secret"
+assert_mask $'tab\tsecret' "set" "secret with tab"
+assert_mask 'quote"and'\''tick' "set" "secret with quotes"
+assert_mask 'slash\\and space' "set" "secret with slash and space"
+assert_mask '🔑token' "set" "secret with emoji"
+assert_mask $'line1\nline2' "set" "secret with newline"
+
+# A masked line printed by the helper must not contain the raw secret.
+# shellcheck disable=SC2016
+special='p@$$w0rd!&*()[]{}|;<>?'
+masked_line="$(readout_setting "" "Admin password" "$(readout_mask_secret "$special")")"
+assert_contains "$masked_line" "Admin password: set" "masked setting line"
+assert_absent "$masked_line" "$special" "masked setting hides special secret"
+assert_absent "$plain_out" "$special" "demo does not print a sample secret"
+assert_absent "$plain_out" "super-secret" "demo does not print a sample token"
+
+# Storage helper with a stub pvesm. Values are placeholders.
+stub_dir="$(mktemp -d)"
+trap 'rm -rf "$stub_dir"' EXIT
+cat > "${stub_dir}/pvesm" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "Name Type Status Total Used Available Percent"
+printf '%s\n' "local-lvm lvmthin active 104857600 20971520 83886080 20.00%"
+EOF
+chmod 755 "${stub_dir}/pvesm"
+storage_line="$(PATH="${stub_dir}:$PATH" readout_storage_line "local-lvm")"
+assert_contains "$storage_line" "local-lvm (lvmthin):" "storage name and type"
+assert_contains "$storage_line" "free" "storage free"
+assert_contains "$storage_line" "used" "storage used"
+
+# Git SHA helper against this repository.
+sha_line="$(readout_git_sha "$root")"
+full="$(git -C "$root" rev-parse HEAD)"
+assert_contains "$sha_line" "$full" "git sha full"
+
+# A preset READOUT_SH_LOADED must not skip loading the helpers.
+guard_out="$(
+  READOUT_SH_LOADED=1 bash -c 'source "$1"; declare -F readout_init >/dev/null && printf loaded' \
+    bash "$readout"
+)"
+if [[ "$guard_out" != "loaded" ]]; then
+  note "FAIL guard with READOUT_SH_LOADED preset: ${guard_out}"
+  fail=1
+fi
+
+# Failing and long-output pveversion stubs. Both run under pipefail.
+pve_stub="${stub_dir}/pveversion"
+cat > "$pve_stub" <<'EOF'
+#!/usr/bin/env bash
+exit 2
+EOF
+chmod 755 "$pve_stub"
+fail_pve="$(
+  PATH="${stub_dir}:$PATH" bash -c 'set -euo pipefail; source "$1"; readout_pve_version' \
+    bash "$readout"
+)"
+if [[ "$fail_pve" != "unavailable" ]]; then
+  note "FAIL failing pveversion: ${fail_pve}"
+  fail=1
+fi
+
+cat > "$pve_stub" <<'EOF'
+#!/usr/bin/env bash
+# Many lines so a first-line reader closes the pipe and can SIGPIPE us.
+i=0
+while [[ "$i" -lt 5000 ]]; do
+  printf 'pve-manager/9.0.0/placeholder line %s\n' "$i"
+  i=$((i + 1))
+done
+EOF
+chmod 755 "$pve_stub"
+long_pve="$(
+  PATH="${stub_dir}:$PATH" bash -c 'set -euo pipefail; source "$1"; readout_pve_version' \
+    bash "$readout"
+)"
+if [[ "$long_pve" != "pve-manager/9.0.0/placeholder line 0" ]]; then
+  note "FAIL long-output pveversion: ${long_pve}"
+  fail=1
+fi
+
+# Installer wiring: helper is sourced, secrets are masked, pct create stays.
+setup="${root}/setup.sh"
+if ! grep -q 'scripts/lib/readout.sh' "$setup"; then
+  note "FAIL setup.sh does not source scripts/lib/readout.sh"
+  fail=1
+fi
+if ! grep -q 'readout_banner' "$setup"; then
+  note "FAIL setup.sh does not print the readout banner"
+  fail=1
+fi
+if ! grep -q 'readout_mask_secret' "$setup"; then
+  note "FAIL setup.sh does not mask secrets"
+  fail=1
+fi
+if ! grep -q 'pct create' "$setup"; then
+  note "FAIL setup.sh lost pct create"
+  fail=1
+fi
+if ! grep -q -- '--features nesting=1' "$setup"; then
+  note "FAIL setup.sh lost nesting=1"
+  fail=1
+fi
+if ! grep -q 'ip=dhcp' "$setup"; then
+  note "FAIL setup.sh lost the DHCP default"
+  fail=1
+fi
+if grep -n 'echo.*ADMIN_PASS' "$setup" | grep -v 'readout_mask_secret' | grep -v 'ADMIN_PASS_B64' | grep -v 'ADMIN_PASS_CONFIRM' >/dev/null; then
+  note "FAIL setup.sh echoes ADMIN_PASS"
+  fail=1
+fi
+if grep -q 'echo.*smb_pass' "$setup"; then
+  note "FAIL setup.sh echoes smb_pass"
+  fail=1
+fi
+
+install="${root}/install.sh"
+if ! grep -q 'scripts/lib/readout.sh' "$install"; then
+  note "FAIL install.sh does not download the readout helper"
+  fail=1
+fi
+
+# ERR trap from setup.sh must keep the original exit status.
+trap_src="$(awk '/^gp_readout_on_err\(\)/,/^gp_commit_pair\(\)/ {if ($0 ~ /^gp_commit_pair/) exit; print}' "$setup")"
+if [[ -z "$trap_src" ]]; then
+  note "FAIL could not extract setup.sh traps"
+  fail=1
+else
+  err_rc=0
+  bash -c 'set -euo pipefail; source "$1"; readout_init --plain; eval "$2"; trap "gp_readout_on_err \$?" ERR; trap gp_readout_on_int INT; bash -c "exit 42"' \
+    bash "$readout" "$trap_src" >/dev/null 2>&1 || err_rc=$?
+  if [[ "$err_rc" -ne 42 ]]; then
+    note "FAIL ERR trap exit status: ${err_rc}"
+    fail=1
+  fi
+
+  int_rc=0
+  # Background jobs ignore SIGINT unless job control is on.
+  set -m
+  bash -c 'set -euo pipefail; source "$1"; readout_init --plain; eval "$2"; trap "gp_readout_on_err \$?" ERR; trap gp_readout_on_int INT; sleep 30' \
+    bash "$readout" "$trap_src" >/dev/null 2>&1 &
+  int_pid=$!
+  sleep 0.3
+  kill -INT "$int_pid" 2>/dev/null || true
+  wait "$int_pid" || int_rc=$?
+  set +m
+  if [[ "$int_rc" -ne 130 ]]; then
+    note "FAIL INT trap exit status: ${int_rc}"
+    fail=1
+  fi
+fi
+
+if [[ "$fail" -ne 0 ]]; then
+  note "readout tests failed"
+  exit 1
+fi
+printf 'readout tests passed\n'

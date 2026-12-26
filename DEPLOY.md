@@ -28,7 +28,7 @@ Update an existing container from the host:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --update <ctid>
 ```
 
-Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container.
+Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads `setup.sh` and `scripts/lib/readout.sh`. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
 
 ### Path B — Manual LXC, then setup inside the container
 

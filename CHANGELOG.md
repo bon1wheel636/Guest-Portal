@@ -6,7 +6,16 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-26
+
+Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct create` flags, and prints a standard LXC build readout.
+
 ### Changed
+- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints an ASCII banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps.
+- `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
+- Secrets are never written by the readout. The admin password and SMB password are shown only as `set` or `not set`.
+- `install.sh` downloads `setup.sh` and `scripts/lib/readout.sh` together so the curl bootstrap still works without git on the Proxmox host.
+- Runtime values still come from the installer prompts. DHCP stays the default, with optional static addressing. The untracked `settings.local` file is unchanged. README samples use placeholders only (`example.com`, RFC 5737 addresses, `<ctid>`).
 - Guest Smart Home opens `/guest/home` on the portal hostname instead of the stored Home Assistant URL. That page proxies only the assigned dashboard, keeps kiosk on, and sends History, Map, and other Home Assistant UI paths back to the room dashboard. The real dashboard address stays in admin room settings and is not sent to the guest browser.
 - UniFi hotspot landing is the external portal redirect (`/guest/s/<site>/` to registration). Hotspot password or voucher success URLs authorize the phone first, and iOS and Android then close the temporary captive browser before a guest can open the page. Live hostnames and VLAN addresses stay in the gitignored site note.
 - UniFi and Home Assistant setup notes now match Network 10.6 on UniFi OS 5.1 and Home Assistant Core 2026.10: external portal pre-authorization to the reverse proxy only, local dashboard links, and guest-only Kiosk Mode. Live hostnames and VLAN addresses stay in the gitignored site note.

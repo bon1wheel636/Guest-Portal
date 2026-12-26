@@ -37,16 +37,19 @@ msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 DRY_RUN=false
 UPDATE_MODE=false
 UPDATE_CT_ID=""
+PLAIN_MODE=false
+SETUP_ARGS=("$@")
 
 usage() {
-  echo "Usage: bash install.sh [--branch <name>] [--dry-run] [--update [ctid]]"
-  echo "       bash setup.sh [--dry-run] [--update [ctid]]"
+  echo "Usage: bash install.sh [--branch <name>] [--dry-run] [--update [ctid]] [--plain]"
+  echo "       bash setup.sh [--dry-run] [--update [ctid]] [--plain]"
   echo ""
   echo "  On Proxmox, prefer install.sh so git is not required on the host:"
   echo "    bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)\""
   echo ""
   echo "  --dry-run       Show the selected plan and stop before making changes"
   echo "  --update [ctid] Update an existing Guest Portal LXC instead of creating a new one"
+  echo "  --plain         Print the LXC build readout with no emoji and no colour"
   echo "  --help          Show this help"
 }
 
@@ -54,6 +57,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      shift
+      ;;
+    --plain)
+      PLAIN_MODE=true
       shift
       ;;
     --update)
@@ -79,30 +86,20 @@ done
 
 header_info() {
   clear
-  echo -e "${BL}"
-  echo '   ____                 _     ____            _        _ '
-  echo '  / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |'
-  echo ' | |  _| | | |/ _ \/ __| __| | |_) / _ \|  __| __/ _` | |'
-  echo ' | |_| | |_| |  __/\__ \ |_  |  __/ (_) | |  | || (_| | |'
-  echo '  \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|'
-  echo -e "${CL}"
+  if declare -F readout_banner >/dev/null 2>&1; then
+    readout_banner "Guest Portal"
+  else
+    echo -e "${BL}"
+    echo '   ____                 _     ____            _        _ '
+    echo '  / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |'
+    echo ' | |  _| | | |/ _ \/ __| __| | |_) / _ \|  __| __/ _` | |'
+    echo ' | |_| | |_| |  __/\__ \ |_  |  __/ (_) | |  | || (_| | |'
+    echo '  \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|'
+    echo -e "${CL}"
+  fi
   echo -e "${TAB}${DGN}Proxmox LXC Installer${CL}"
   echo ""
 }
-
-# ─── Pre-flight Checks ─────────────────────────────────────────────────────
-
-header_info
-
-if [[ "$(id -u)" -ne 0 ]]; then
-  msg_error "This script must be run as root on a Proxmox host."
-  exit 1
-fi
-
-if ! command -v pct &>/dev/null; then
-  msg_error "pct command not found. Run this script on a Proxmox host."
-  exit 1
-fi
 
 # ─── Defaults ───────────────────────────────────────────────────────────────
 
@@ -196,6 +193,188 @@ resolve_script_dir() {
   fi
   return 1
 }
+
+# Load the shared LXC build readout helper. A git checkout has it next to
+# this script. A curl of setup.sh alone downloads the pinned copy.
+gp_load_readout() {
+  local script_dir="" candidate="" tmp=""
+  if script_dir="$(resolve_script_dir)"; then
+    candidate="${script_dir}/scripts/lib/readout.sh"
+    if [[ -f "$candidate" ]]; then
+      gp_readout_lib="$candidate"
+    fi
+  fi
+  if [[ -z "${gp_readout_lib:-}" && -f "./scripts/lib/readout.sh" ]]; then
+    gp_readout_lib="$(pwd)/scripts/lib/readout.sh"
+  fi
+  if [[ -z "${gp_readout_lib:-}" ]]; then
+    tmp="$(mktemp)"
+    if curl -fsSL "${var_repo_raw}/scripts/lib/readout.sh" -o "$tmp"; then
+      gp_readout_lib="$tmp"
+    else
+      msg_error "Missing scripts/lib/readout.sh"
+      exit 1
+    fi
+  fi
+  # shellcheck source=scripts/lib/readout.sh
+  # shellcheck disable=SC1091
+  source "$gp_readout_lib"
+}
+
+gp_enable_readout_messages() {
+  msg_info() { readout_step_start "$1"; }
+  msg_ok() { readout_step_ok "$1"; }
+  msg_error() {
+    if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+      readout_step_fail "$1" >&2
+    else
+      readout_fail "$1" >&2
+    fi
+  }
+}
+
+gp_readout_on_err() {
+  local rc="${1:-1}"
+  trap - ERR INT
+  if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+    readout_step_fail || true
+  fi
+  exit "$rc"
+}
+
+gp_readout_on_int() {
+  trap - ERR INT
+  if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+    readout_step_fail || true
+  fi
+  exit 130
+}
+
+gp_commit_pair() {
+  local dir="${1:-}"
+  local short full
+  if [[ -n "$dir" ]]; then
+    read -r short full < <(readout_git_sha "$dir")
+  else
+    short="unavailable"
+    full="unavailable"
+  fi
+  printf '%s %s\n' "$short" "$full"
+}
+
+gp_print_commit_lines() {
+  local dir="" short full
+  if dir="$(resolve_script_dir)"; then
+    :
+  else
+    dir=""
+  fi
+  read -r short full < <(gp_commit_pair "$dir")
+  if [[ "$full" == "unavailable" ]]; then
+    printf 'Engine commit: unavailable\n'
+    printf 'Scripts commit: unavailable\n'
+    printf 'Script commit: unavailable\n'
+  else
+    printf 'Engine commit: %s (%s)\n' "$short" "$full"
+    printf 'Scripts commit: %s (%s)\n' "$short" "$full"
+    readout_script_sha "$dir"
+  fi
+  printf 'Bootstrap ref: %s\n' "$var_bootstrap_ref"
+}
+
+gp_print_build_readout() {
+  local mode="$1"
+  local os_label="${2:-debian 13 preferred, debian 12 fallback}"
+  local storage_label="${3:-auto (local-lvm or local-zfs)}"
+  local ipv4_label="${CT_IP_DISPLAY}"
+  if [[ "${ipv4_label}" == "DHCP" ]]; then
+    ipv4_label="dhcp"
+  fi
+
+  readout_mode "$mode" "$(readout_node_name)"
+  readout_host_line
+  gp_print_commit_lines
+
+  # readout_settings_block reads these names. They stay unexported.
+  # shellcheck disable=SC2034
+  READOUT_OS="$os_label"
+  # shellcheck disable=SC2034
+  READOUT_CT_TYPE="$(printf '%s' "$CT_PRIVILEGE_DISPLAY" | tr '[:upper:]' '[:lower:]')"
+  # shellcheck disable=SC2034
+  READOUT_CT_ID="$CT_ID"
+  # shellcheck disable=SC2034
+  READOUT_HOSTNAME="$CT_HOSTNAME"
+  # shellcheck disable=SC2034
+  READOUT_DISK="${CT_DISK} GB on ${storage_label}"
+  # shellcheck disable=SC2034
+  READOUT_CORES="$CT_CPU"
+  # shellcheck disable=SC2034
+  READOUT_RAM="${CT_RAM} MiB"
+  # shellcheck disable=SC2034
+  READOUT_BRIDGE="$CT_BRIDGE"
+  # shellcheck disable=SC2034
+  READOUT_IPV4="$ipv4_label"
+  # shellcheck disable=SC2034
+  READOUT_IPV6="off"
+  # shellcheck disable=SC2034
+  READOUT_FUSE="disabled"
+  # shellcheck disable=SC2034
+  READOUT_NESTING="enabled"
+  # shellcheck disable=SC2034
+  READOUT_KEYCTL="disabled"
+  # shellcheck disable=SC2034
+  READOUT_GPU="none"
+  # shellcheck disable=SC2034
+  READOUT_PROTECTION="disabled"
+  # shellcheck disable=SC2034
+  READOUT_TIMEZONE="host"
+  # shellcheck disable=SC2034
+  READOUT_VERBOSE="off"
+  readout_settings_block
+  if [[ -n "${CT_GATEWAY:-}" ]]; then
+    readout_setting "$READOUT_ICON_IPV4" "Gateway" "$CT_GATEWAY"
+  fi
+  if [[ -n "${CT_DNS:-}" ]]; then
+    readout_setting "" "DNS" "$CT_DNS"
+  fi
+  readout_setting "" "Storage" "$storage_label"
+  readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
+}
+
+gp_print_validation_lines() {
+  local storage_line=""
+  if storage_line="$(readout_storage_line "$var_rootfs_storage")"; then
+    readout_validated "Storage ${storage_line}"
+  else
+    readout_fail "Storage ${storage_line}"
+  fi
+  readout_validated "Template present and valid: ${var_os_template}"
+  readout_validated "Local settings/defaults: not saved on this host"
+}
+
+gp_load_readout
+if [[ "$PLAIN_MODE" == "true" ]]; then
+  readout_init --plain
+else
+  readout_init "${SETUP_ARGS[@]}"
+fi
+gp_enable_readout_messages
+trap 'gp_readout_on_err $?' ERR
+trap gp_readout_on_int INT
+
+# ─── Pre-flight Checks ─────────────────────────────────────────────────────
+
+header_info
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  msg_error "This script must be run as root on a Proxmox host."
+  exit 1
+fi
+
+if ! command -v pct &>/dev/null; then
+  msg_error "pct command not found. Run this script on a Proxmox host."
+  exit 1
+fi
 
 fetch_nginx_template() {
   local dest="$1"
@@ -360,7 +539,10 @@ update_existing_install() {
   header_info
   echo -e "${TAB}${BOLD}Update Existing Guest Portal Install${CL}"
   echo ""
-  echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${target_ct}${CL}"
+  readout_mode "Update" "$(readout_node_name)"
+  readout_host_line
+  gp_print_commit_lines
+  readout_setting "$READOUT_ICON_ID" "CT ID" "$target_ct"
   echo -e "${INFO}${YW}The updater prompts before code, service, app state, NAS path, or restart changes.${CL}"
   echo ""
 
@@ -590,14 +772,11 @@ fi
 header_info
 echo -e "${TAB}${BOLD}Container Configuration Summary${CL}"
 echo ""
-echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}"
-echo -e "${HOSTNAME_ICON}${BOLD}${DGN}Hostname: ${BGN}${CT_HOSTNAME}${CL}"
-echo -e "${DISKSIZE}${BOLD}${DGN}Disk Size: ${BGN}${CT_DISK} GB${CL}"
-echo -e "${CPUCORE}${BOLD}${DGN}CPU Cores: ${BGN}${CT_CPU}${CL}"
-echo -e "${RAMSIZE}${BOLD}${DGN}RAM Size: ${BGN}${CT_RAM} MiB${CL}"
-echo -e "${BRIDGE_ICON}${BOLD}${DGN}Bridge: ${BGN}${CT_BRIDGE}${CL}"
-echo -e "${NETWORK}${BOLD}${DGN}IPv4: ${BGN}${CT_IP_DISPLAY}${CL}"
-echo -e "${TAB}${BOLD}${DGN}Isolation: ${BGN}${CT_PRIVILEGE_DISPLAY}${CL}"
+if [[ "$SETTINGS_CHOICE" == "2" ]]; then
+  gp_print_build_readout "Advanced"
+else
+  gp_print_build_readout "Default"
+fi
 echo ""
 read -p "  Continue with these settings? [y/n] (default: y): " confirm
 confirm=${confirm:-y}
@@ -623,8 +802,18 @@ ensure_ct_id_available "$CT_ID"
 # ─── Create Container ──────────────────────────────────────────────────────
 
 header_info
-echo -e "${INFO}${YW}Using template: ${var_os_template}${CL}"
-echo -e "${INFO}${YW}Using storage: ${var_rootfs_storage}:${CT_DISK}${CL}"
+gp_os_label="$var_os_template"
+case "$var_os_template" in
+  *debian-13*) gp_os_label="debian 13" ;;
+  *debian-12*) gp_os_label="debian 12" ;;
+esac
+if [[ "$SETTINGS_CHOICE" == "2" ]]; then
+  gp_print_build_readout "Advanced" "$gp_os_label" "$var_rootfs_storage"
+else
+  gp_print_build_readout "Default" "$gp_os_label" "$var_rootfs_storage"
+fi
+readout_creating "a Guest Portal LXC"
+gp_print_validation_lines
 echo ""
 msg_info "Creating LXC container ${CT_ID}"
 run_pct_create "$CT_ID" "$var_os_template" \
@@ -718,6 +907,7 @@ admin_choice=${admin_choice:-1}
 
 ADMIN_USER=""
 ADMIN_HASH=""
+ADMIN_PASS=""
 
 if [[ "$admin_choice" == "1" ]]; then
   read -p "  Admin username (default: admin): " ADMIN_USER
@@ -747,6 +937,7 @@ if [[ "$admin_choice" == "1" ]]; then
     node -e 'require(\"bcrypt\").hash(Buffer.from(process.env.PASS_B64,\"base64\").toString(),10).then(console.log)'
   ")
   msg_ok "Admin credentials configured (${ADMIN_USER})"
+  readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
 fi
 
 # ─── Write Config Files ────────────────────────────────────────────────────
@@ -900,6 +1091,7 @@ case "$storage_choice" in
     read -p "  SMB username: " smb_user
     read -sp "  SMB password: " smb_pass
     echo
+    readout_setting "" "SMB password" "$(readout_mask_secret "${smb_pass:-}")"
     read -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 

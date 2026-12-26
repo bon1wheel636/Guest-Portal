@@ -6,6 +6,10 @@
 #
 # Pin a branch or fork:
 #   GUEST_PORTAL_BRANCH=main bash -c "$(curl -fsSL .../install.sh)"
+#
+# setup.sh sources scripts/lib/readout.sh. This bootstrap downloads both
+# files into a temporary directory so the helper is present even when git
+# is not installed on the host.
 
 set -euo pipefail
 
@@ -24,4 +28,14 @@ if ! command -v curl >/dev/null 2>&1; then
   exit 1
 fi
 
-exec bash <(curl -fsSL "${RAW_BASE}/setup.sh") "$@"
+WORKDIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+mkdir -p "${WORKDIR}/scripts/lib"
+curl -fsSL "${RAW_BASE}/setup.sh" -o "${WORKDIR}/setup.sh"
+curl -fsSL "${RAW_BASE}/scripts/lib/readout.sh" -o "${WORKDIR}/scripts/lib/readout.sh"
+
+bash "${WORKDIR}/setup.sh" "$@"
