@@ -62,15 +62,59 @@ function tightenSecretPermissions(dirPath) {
   }
 }
 
-function ipv4FromMapped(host) {
-  const value = String(host || '').toLowerCase();
-  const dotted = value.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (dotted && net.isIP(dotted[1]) === 4) return dotted[1];
-  const hex = value.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (!hex) return '';
-  const hi = parseInt(hex[1], 16);
-  const lo = parseInt(hex[2], 16);
+function expandIpv6(host) {
+  let value = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const zone = value.indexOf('%');
+  if (zone !== -1) value = value.slice(0, zone);
+  if (!value.includes(':')) return null;
+  const dotted = value.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted) {
+    if (net.isIP(dotted[2]) !== 4) return null;
+    const octets = dotted[2].split('.').map(part => Number(part));
+    value = `${dotted[1]}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+  }
+  const halves = value.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (head.some(part => !/^[0-9a-f]{1,4}$/.test(part)) || tail.some(part => !/^[0-9a-f]{1,4}$/.test(part))) {
+    return null;
+  }
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const parts = halves.length === 2
+    ? [...head, ...Array(missing).fill('0'), ...tail]
+    : head;
+  if (parts.length !== 8) return null;
+  return parts.map(part => parseInt(part, 16));
+}
+
+function ipv4FromHextets(hi, lo) {
   return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+}
+
+function ipv4FromMapped(host) {
+  const parts = expandIpv6(host);
+  if (!parts) return '';
+  const [a, b, c, d, e, f, g, h] = parts;
+  // IPv4-mapped ::ffff:0:0/96, including dotted and hex spellings.
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) {
+    return ipv4FromHextets(g, h);
+  }
+  // SIIT IPv4-translated ::ffff:0:0:0/96.
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0xffff && f === 0) {
+    return ipv4FromHextets(g, h);
+  }
+  // Deprecated IPv4-compatible ::/96, excluding :: and ::1.
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0 && !(g === 0 && (h === 0 || h === 1))) {
+    return ipv4FromHextets(g, h);
+  }
+  // NAT64 well-known prefix 64:ff9b::/96.
+  if (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0) {
+    return ipv4FromHextets(g, h);
+  }
+  return '';
 }
 
 function ipv4Octets(address) {
@@ -100,7 +144,6 @@ function normalizeClientIp(address) {
   let value = String(address).trim().toLowerCase().replace(/^\[|\]$/g, '');
   const mapped = ipv4FromMapped(value);
   if (mapped) return mapped;
-  if (value.startsWith('::ffff:')) value = value.slice(7);
   return value;
 }
 

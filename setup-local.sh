@@ -82,6 +82,7 @@ ADMIN_USER="$ADMIN_USER" ADMIN_HASH="$ADMIN_HASH" node -e "
     listenHost: '127.0.0.1',
     trustedProxy: 'loopback',
     unifiTlsInsecure: false,
+    // Local development only. Production installs must verify the UniFi client.
     requireVerifiedUnifiClient: false
   };
   fs.writeFileSync('$CONFIG_DIR/config.json', JSON.stringify(config, null, 2), { mode: 0o600 });
@@ -122,3 +123,6 @@ echo "  npm start"
 echo ""
 echo "Access the portal at: http://localhost:3000"
 echo "Admin panel at: http://localhost:3000/admin.html"
+echo ""
+echo "Note: requireVerifiedUnifiClient is false for local development only."
+echo "Never use this setup-local.sh config in production."

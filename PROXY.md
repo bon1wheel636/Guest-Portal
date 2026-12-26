@@ -15,7 +15,7 @@ Create a Proxy Host with these generic settings:
 
 New installs listen on `127.0.0.1` only. If Nginx Proxy Manager is on another host, set `listenHost` in `/etc/guest-portal/config.json` to the portal LXC address (example `192.0.2.10`) and set `trustedProxy` to the NPM address (example `192.0.2.8`), then restart `guest-portal`. Restrict TCP 3000 to that proxy.
 
-Nginx Proxy Manager forwards **`X-Forwarded-Proto`** and **`Host`** by default. Guest Portal trusts only the configured proxy hop (`trustedProxy`, default loopback) so generated links and session cookies match the HTTPS hostname guests use. You usually do not need a custom header block for those two fields. If downloads or QR links ever show an `http://` origin while the page is `https://`, open **Deployment Status** in admin and confirm **HTTPS detected**; then verify NPM is proxying to port `3000` with HTTPS termination on the proxy host.
+Nginx Proxy Manager forwards **`X-Forwarded-Proto`** and **`Host`** by default. The proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied `X-Forwarded-For` value through unchanged, or the UniFi client IP match can be spoofed. Guest Portal trusts only the configured proxy hop (`trustedProxy`, default loopback) so generated links and session cookies match the HTTPS hostname guests use. You usually do not need a custom header block for those two fields. If downloads or QR links ever show an `http://` origin while the page is `https://`, open **Deployment Status** in admin and confirm **HTTPS detected**; then verify NPM is proxying to port `3000` with HTTPS termination on the proxy host.
 - Cache Assets: off
 - Block Common Exploits: on
 - Websockets Support: on

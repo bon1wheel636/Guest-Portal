@@ -30,9 +30,10 @@ fi
 
 eval "$(sed -n '/^nas_value_is_safe()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^require_safe_nas_value()/,/^}/p' "$SETUP")"
-# require_safe_nas_value calls msg_error from setup.sh.
-# shellcheck disable=SC2317
+# require_safe_nas_value, extracted from setup.sh, reports through msg_error.
+# Call the stub here as well: shellcheck does not follow the eval'd function body.
 msg_error() { :; }
+msg_error "nas quoting stub"
 
 if nas_value_is_safe "/mnt/nas/guest-photos"; then
   pass "plain NAS mount path is accepted"

@@ -44,6 +44,8 @@ function main() {
   assert.strictEqual(hostnameLooksBlocked('169.254.1.1'), true);
   assert.strictEqual(hostnameLooksBlocked('hass.example'), false);
   assert.strictEqual(hostnameLooksBlocked('192.0.2.10'), false);
+  assert.strictEqual(hostnameLooksBlocked('64:ff9b::c000:20a'), false);
+  assert.strictEqual(hostnameLooksBlocked('2001:db8::7f00:1'), false);
 
   const blockedHosts = [
     '127.0.0.2',
@@ -60,7 +62,13 @@ function main() {
     'fe90::1',
     '[fe90::1]',
     'febf::1',
-    '[febf::1]'
+    '[febf::1]',
+    '::7f00:1',
+    '[::7f00:1]',
+    '::ffff:0:7f00:1',
+    '[::ffff:0:7f00:1]',
+    '64:ff9b::7f00:1',
+    '[64:ff9b::7f00:1]'
   ];
   for (const host of blockedHosts) {
     assert.strictEqual(hostnameLooksBlocked(host), true, host);

@@ -1,3 +1,4 @@
+const dns = require('dns').promises;
 const http = require('http');
 const assert = require('assert');
 const { checkUrlReachability, reachabilityFromStatus, assertUrlAllowed } = require('../url-check');
@@ -80,7 +81,10 @@ async function main() {
     'http://[::ffff:7f00:1]/dash',
     'http://[::ffff:a9fe:a9fe]/dash',
     'http://[fe90::1]/dash',
-    'http://[febf::1]/dash'
+    'http://[febf::1]/dash',
+    'http://[::7f00:1]/dash',
+    'http://[::ffff:0:7f00:1]/dash',
+    'http://[64:ff9b::7f00:1]/dash'
   ];
   for (const rawUrl of bypasses) {
     const result = await assertUrlAllowed(rawUrl, new Set([new URL(rawUrl).origin]));
@@ -92,7 +96,62 @@ async function main() {
   assert.strictEqual(documented.ok, true);
 
   await new Promise(resolve => server.close(resolve));
+  await testPinnedConnect();
   console.log('url check ok');
+}
+
+function localUnblockedAddress() {
+  const os = require('os');
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries || []) {
+      if (entry.family === 'IPv4' && !entry.internal && !entry.address.startsWith('127.') && !entry.address.startsWith('169.254.')) {
+        return entry.address;
+      }
+    }
+  }
+  return '';
+}
+
+async function testPinnedConnect() {
+  const address = localUnblockedAddress();
+  assert.ok(address, 'need a non-loopback IPv4 address to test DNS pin');
+  const seen = [];
+  const pinnedServer = http.createServer((req, res) => {
+    seen.push({
+      host: req.headers.host,
+      local: req.socket.localAddress
+    });
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html>dashboard</html>');
+  });
+  await new Promise(resolve => pinnedServer.listen(0, address, resolve));
+  const port = pinnedServer.address().port;
+  const originalLookup = dns.lookup;
+  let lookups = 0;
+  dns.lookup = async (hostname, options) => {
+    if (hostname === 'dash.example') {
+      lookups += 1;
+      // First answer is the validated address. A later lookup would rebind to loopback.
+      const chosen = lookups === 1 ? address : '127.0.0.1';
+      if (options && options.all) return [{ address: chosen, family: 4 }];
+      return { address: chosen, family: 4 };
+    }
+    return originalLookup(hostname, options);
+  };
+  try {
+    const origin = `http://dash.example:${port}`;
+    const result = await checkUrlReachability(`${origin}/dashboard`, {
+      allowedOrigins: new Set([origin])
+    });
+    assert.strictEqual(result.reachable, true, result.error || 'pinned dashboard check');
+    assert.strictEqual(lookups, 1, 'connect must reuse the validated lookup');
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].host, `dash.example:${port}`);
+    assert.ok(seen[0].local === address || seen[0].local === `::ffff:${address}`);
+  } finally {
+    dns.lookup = originalLookup;
+    await new Promise(resolve => pinnedServer.close(resolve));
+  }
 }
 
 main().catch(err => {

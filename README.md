@@ -101,6 +101,11 @@ bash setup.sh
   1. **Nginx Proxy Manager** — step-by-step NPM dashboard instructions
   2. **New NGINX container** — creates a dedicated LXC with auto-configured config
   3. **Skip / Manual** — configure your own proxy later
+- The reverse proxy must append to `X-Forwarded-For` and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. Generic nginx:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
 
 ## 📄 Documentation
 
@@ -137,8 +142,9 @@ bash setup.sh
 - When UniFi is configured, registration and resume require a controller-verified guest client whose listed IP matches the requester. Resume also requires the guest name. A device-link code still opens a visit on another phone
 - UniFi TLS pinning checks the certificate fingerprint before the API key is sent. A configured pin is used even when skip-verify is on
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
-- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability
+- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability. Dashboard URL checks decode IPv4-compatible, SIIT-mapped, and NAT64 addresses, then connect to the IP that was resolved and validated while keeping the original Host header and TLS server name
 - HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
+- The reverse proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. See the reverse proxy note above
 - Session codes are one-time and time-limited
 - Guest tokens for persistent sessions with expiration dates
 - HTTPS support with TLS 1.2+, HSTS, and security headers (via nginx config)
