@@ -1,6 +1,43 @@
 #!/usr/bin/env bash
 # Guest Portal LXC Setup Script
 # https://github.com/bon1wheel636/guest-portal
+#
+# Run this from a clean root shell. Do not export BASH_ENV or ENV.
+
+# Re-exec once with a minimal environment so BASH_ENV, imported functions,
+# and an inherited PATH cannot run ahead of helper loading.
+if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
+  _gp_src="${BASH_SOURCE[0]:-}"
+  if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
+    case "$_gp_src" in
+      /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
+      *)
+        exec /usr/bin/env -i \
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+          HOME="${HOME:-/root}" \
+          TERM="${TERM:-dumb}" \
+          LANG="${LANG:-C.UTF-8}" \
+          USER="${USER:-root}" \
+          ${GUEST_PORTAL_BOOTSTRAP_REF+GUEST_PORTAL_BOOTSTRAP_REF="$GUEST_PORTAL_BOOTSTRAP_REF"} \
+          ${NO_COLOR+NO_COLOR="$NO_COLOR"} \
+          GP_INSTALLER_CLEAN=1 \
+          /bin/bash --noprofile --norc "$_gp_src" "$@"
+        ;;
+    esac
+  fi
+fi
+unset BASH_ENV ENV
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Drop functions imported from the environment before this script defines its own.
+if [[ -n "${GP_INSTALLER_CLEAN:-}" ]]; then
+  :
+else
+  while IFS= read -r _gp_fn; do
+    [[ -n "$_gp_fn" ]] || continue
+    unset -f "$_gp_fn" 2>/dev/null || true
+  done < <(builtin declare -F | while IFS= read -r _gp_decl; do printf '%s\n' "${_gp_decl##* }"; done)
+fi
+unset -f source command builtin 2>/dev/null || true
 
 set -euo pipefail
 
@@ -192,14 +229,83 @@ resolve_script_dir() {
     /dev/fd/*|/proc/*/fd/*|/dev/stdin|-) return 1 ;;
   esac
   [[ -f "$source" ]] || return 1
-  # command -p uses the default PATH, so an inherited PATH or an exported
-  # readlink/dirname function cannot point this at another helper.
-  real="$(command -p readlink -f "$source" 2>/dev/null || true)"
+  # Absolute readlink, so an inherited PATH or an exported function
+  # cannot point this at another helper.
+  real="$(/usr/bin/readlink -f "$source" 2>/dev/null || true)"
   [[ -n "$real" && -f "$real" ]] || return 1
   case "$real" in
     /dev/fd/*|/proc/*/fd/*|/dev/stdin) return 1 ;;
   esac
-  command -p dirname "$real"
+  /usr/bin/dirname "$real"
+}
+
+# Owner is root or the owner of this script. Group or other write is refused.
+gp_mode_owner_ok() {
+  local path="$1"
+  local script_uid="$2"
+  local uid="" mode=""
+  uid="$(/usr/bin/stat -c %u "$path")"
+  mode="$(/usr/bin/stat -c %a "$path")"
+  if [[ "$uid" != "0" && "$uid" != "$script_uid" ]]; then
+    return 1
+  fi
+  if (( (8#$mode & 8#022) != 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+# Walk scripts/lib/readout.sh under the resolved script directory.
+# Every component must be a real directory or file, not a symlink, and
+# must stay owned by root or the script owner without group/other write.
+gp_helper_path_ok() {
+  local script_dir="$1"
+  local script_uid="$2"
+  local part="" current="$script_dir"
+  local resolved=""
+  gp_mode_owner_ok "$script_dir" "$script_uid" || return 1
+  for part in scripts lib readout.sh; do
+    current="${current}/${part}"
+    [[ -e "$current" && ! -L "$current" ]] || return 1
+    gp_mode_owner_ok "$current" "$script_uid" || return 1
+  done
+  [[ -f "$current" ]] || return 1
+  resolved="$(/usr/bin/readlink -f "$current" 2>/dev/null || true)"
+  [[ -n "$resolved" && "$resolved" == "$current" ]] || return 1
+  case "$resolved" in
+    "$script_dir"/*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$resolved"
+}
+
+gp_manifest_sha256() {
+  local manifest="$1"
+  local relpath="$2"
+  local line="" rest="" hash=""
+  local prefix="| \`${relpath}\` |"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$prefix"* ]]; then
+      rest="${line##*| \`}"
+      hash="${rest%%\`*}"
+      printf '%s' "$hash"
+      return 0
+    fi
+  done < "$manifest"
+}
+
+gp_verify_against_manifest() {
+  local file="$1"
+  local relpath="$2"
+  local manifest="$3"
+  local expect="" got="" out=""
+  expect="$(gp_manifest_sha256 "$manifest" "$relpath")"
+  out="$(/usr/bin/sha256sum -- "$file")"
+  got="${out%% *}"
+  if [[ -z "$expect" || "$got" != "$expect" ]]; then
+    msg_error "Refusing ${relpath}: SHA-256 does not match MANIFEST.md."
+    exit 1
+  fi
 }
 
 # Load the shared LXC build readout helper from the real directory that
@@ -208,24 +314,46 @@ resolve_script_dir() {
 # never download one: setup.sh runs as root, the v1.4.0 pin does not
 # contain this file, and unverified remote code must not be sourced.
 # A piped or process-substituted setup.sh must use install.sh instead.
+# A git checkout is hashed against MANIFEST.md next to setup.sh.
 gp_load_readout() {
   local gp_readout_lib=""
-  local script_dir="" candidate=""
+  local script_dir="" script_real="" script_uid="" manifest=""
   # Ignore an inherited gp_readout_lib. Only the helper next to this
   # script may be sourced. No other inherited variable chooses the path.
   if script_dir="$(resolve_script_dir)"; then
-    candidate="${script_dir}/scripts/lib/readout.sh"
-    if [[ -f "$candidate" && ! -L "$candidate" ]]; then
-      gp_readout_lib="$candidate"
+    script_real="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
+    script_uid="$(/usr/bin/stat -c %u "$script_real")"
+    manifest="${script_dir}/MANIFEST.md"
+    if [[ -f "$manifest" && ! -L "$manifest" ]] && gp_mode_owner_ok "$manifest" "$script_uid"; then
+      gp_verify_against_manifest "$script_real" "setup.sh" "$manifest"
+      if gp_readout_lib="$(gp_helper_path_ok "$script_dir" "$script_uid")"; then
+        gp_verify_against_manifest "$gp_readout_lib" "scripts/lib/readout.sh" "$manifest"
+      else
+        gp_readout_lib=""
+      fi
     fi
   fi
   if [[ -z "$gp_readout_lib" ]]; then
     msg_error "Missing scripts/lib/readout.sh next to setup.sh. Use install.sh or a git checkout."
     exit 1
   fi
+  # Hash again immediately before source.
+  gp_verify_against_manifest "$gp_readout_lib" "scripts/lib/readout.sh" "$manifest"
   # shellcheck source=scripts/lib/readout.sh
   # shellcheck disable=SC1091
   builtin source "$gp_readout_lib"
+}
+
+gp_xtrace_save=""
+gp_xtrace_off() {
+  gp_xtrace_save="$-"
+  set +x
+}
+gp_xtrace_restore() {
+  case "$gp_xtrace_save" in
+    *x*) set -x ;;
+  esac
+  gp_xtrace_save=""
 }
 
 gp_enable_readout_messages() {
@@ -941,24 +1069,35 @@ if [[ "$admin_choice" == "1" ]]; then
   fi
 
   while true; do
+    gp_xtrace_off
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
     echo
+    gp_xtrace_restore
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
       break
     fi
     echo -e "${TAB}${RD}Passwords do not match. Try again.${CL}"
   done
+  unset ADMIN_PASS_CONFIRM
 
   msg_info "Hashing admin password"
-  ADMIN_PASS_B64=$(printf '%s' "$ADMIN_PASS" | base64 -w0)
-  ADMIN_HASH=$(pct exec "$CT_ID" -- bash -c "
-    export PASS_B64=$ADMIN_PASS_B64
-    node -e 'require(\"bcrypt\").hash(Buffer.from(process.env.PASS_B64,\"base64\").toString(),10).then(console.log)'
-  ")
+  gp_xtrace_off
+  # Pass the password on stdin. Do not put it on the pct exec argument list.
+  # The remote script is single-quoted so the container expands its own variables.
+  # shellcheck disable=SC2016
+  ADMIN_HASH=$(printf '%s' "$ADMIN_PASS" | pct exec "$CT_ID" -- bash -c '
+    umask 077
+    tmp="$(mktemp /root/gp-admin.XXXXXX)"
+    cat > "$tmp"
+    node -e "require(\"bcrypt\").hash(require(\"fs\").readFileSync(process.argv[1],\"utf8\"),10).then(console.log)" "$tmp"
+    rm -f "$tmp"
+  ')
   msg_ok "Admin credentials configured (${ADMIN_USER})"
   readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
+  unset ADMIN_PASS
+  gp_xtrace_restore
 else
   readout_setting "" "Admin password" "$(readout_mask_secret "")"
 fi
@@ -1112,30 +1251,34 @@ case "$storage_choice" in
     read -r -p "  SMB server (e.g. 192.168.1.50): " nas_ip
     read -r -p "  SMB share name (e.g. guest-photos): " smb_share
     read -r -p "  SMB username: " smb_user
+    gp_xtrace_off
     read -r -sp "  SMB password: " smb_pass
     echo
     readout_setting "" "SMB password" "$(readout_mask_secret "${smb_pass:-}")"
+    gp_xtrace_restore
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     msg_info "Installing CIFS client and mounting share"
-    SMB_USER_B64=$(printf '%s' "$smb_user" | base64 -w0)
-    SMB_PASS_B64=$(printf '%s' "$smb_pass" | base64 -w0)
-
-    pct exec "$CT_ID" -- bash -c "
-      apt-get install -y cifs-utils >/dev/null 2>&1 &&
+    gp_xtrace_off
+    # Username and password travel on stdin, not on the pct exec argument list.
+    printf '%s\n%s\n' "$smb_user" "$smb_pass" | pct exec "$CT_ID" -- bash -c "
+      IFS= read -r smb_u &&
+      IFS= read -r smb_p &&
+      apt-get install -y cifs-utils >/dev/null 2>&1 </dev/null &&
       mkdir -p '${nas_mount}' &&
-      export SMB_U_B64=$SMB_USER_B64 SMB_P_B64=$SMB_PASS_B64
-      node -e '
-        var fs = require(\"fs\");
-        var u = Buffer.from(process.env.SMB_U_B64, \"base64\").toString();
-        var p = Buffer.from(process.env.SMB_P_B64, \"base64\").toString();
-        fs.writeFileSync(\"/etc/guest-portal/.smbcredentials\", \"username=\" + u + \"\npassword=\" + p + \"\n\", { mode: 0o600 });
-      ' &&
+      umask 077 &&
+      tmp=\"\$(mktemp /root/gp-smb.XXXXXX)\" &&
+      printf 'username=%s\npassword=%s\n' \"\$smb_u\" \"\$smb_p\" > \"\$tmp\" &&
+      unset smb_u smb_p &&
+      install -o root -g root -m 0600 \"\$tmp\" /etc/guest-portal/.smbcredentials &&
+      rm -f \"\$tmp\" &&
       mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec &&
       mkdir -p '${nas_mount}/backgrounds' &&
       echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab
     "
+    unset smb_pass
+    gp_xtrace_restore
 
     if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
       msg_ok "SMB share mounted at ${nas_mount}"
@@ -1350,9 +1493,9 @@ esac
 # ─── Setup Complete ────────────────────────────────────────────────────────
 
 header_info
-echo -e "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
+printf '%s\n' "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
 echo ""
-echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}  (${CT_HOSTNAME})"
+echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}  ($(readout_sanitize "${CT_HOSTNAME}"))"
 echo -e "${GATEWAY}${BOLD}${DGN}Backend: ${BGN}http://${NODEJS_IP}:3000${CL}"
 echo -e "${PROXY}${BOLD}${DGN}Admin Panel: ${BGN}http://${NODEJS_IP}:3000/admin.html${CL}"
 echo ""

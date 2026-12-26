@@ -51,7 +51,7 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
 
 ### Proxmox production (no git on host)
 
-Run this in the **Proxmox host shell**. It downloads the installer with `curl`, creates the LXC, and configures Guest Portal inside the container:
+Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. It downloads the installer with `curl`, creates the LXC, and configures Guest Portal inside the container:
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
@@ -91,7 +91,7 @@ Creating a Guest Portal LXC using the above settings
 [ok] Created LXC container <ctid>
 ```
 
-A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it refuses to run if a SHA-256 does not match. From a git checkout, keep `scripts/lib/readout.sh` next to the installer. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
+A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. Printed hostnames, bridges, addresses, DNS, and version strings drop C0 and C1 control characters. `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from `https://raw.githubusercontent.com`, hashes them with the system `sha256sum`, and refuses to run if a SHA-256 is missing or does not match. It hashes those files again immediately before `bash` runs `setup.sh`. `GUEST_PORTAL_RAW_BASE` is ignored unless `GUEST_PORTAL_INSTALL_TEST=1`, and even then the URL must be `https://raw.githubusercontent.com`. `--branch` and that override cannot be used together. From a git checkout, keep `scripts/lib/readout.sh` and `MANIFEST.md` next to the installer. The checkout is hashed against that manifest. The helper path must stay under the script directory, with no symlink in `scripts`, `scripts/lib`, or `readout.sh`, and those paths must be owned by root or the script owner and not group- or other-writable. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
 

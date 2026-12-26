@@ -208,11 +208,26 @@ readout_strip_plain_args() {
 # Print "set" when VALUE is non-empty, otherwise "not set". Never prints
 # VALUE itself. Use this for every password, token, and API key.
 readout_mask_secret() {
+  local _readout_xtrace="$-"
+  set +x
   if [[ -n "${1:-}" ]]; then
     printf 'set'
   else
     printf 'not set'
   fi
+  case "$_readout_xtrace" in
+    *x*) set -x ;;
+  esac
+}
+
+# readout_sanitize VALUE
+# Drop C0 controls, DEL, and C1 controls so a hostname, address, or
+# version string cannot inject terminal escapes into the readout.
+readout_sanitize() {
+  local value="${1:-}"
+  local LC_ALL=C
+  value="${value//[$'\001'-$'\037'$'\177'$'\200'-$'\237']/}"
+  printf '%s' "$value"
 }
 
 # readout_short_sha FULL
@@ -233,8 +248,8 @@ readout_short_sha() {
 readout_git_sha() {
   local dir="${1:-.}"
   local full short
-  if full="$(git -C "$dir" rev-parse HEAD 2>/dev/null)" && [[ -n "$full" ]]; then
-    short="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || readout_short_sha "$full")"
+  if full="$(/usr/bin/env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$dir" rev-parse HEAD 2>/dev/null)" && [[ -n "$full" ]]; then
+    short="$(/usr/bin/env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$dir" rev-parse --short HEAD 2>/dev/null || readout_short_sha "$full")"
     printf '%s %s\n' "$short" "$full"
   else
     printf 'unavailable unavailable\n'
@@ -251,6 +266,7 @@ readout_pve_version() {
     # SIGPIPE (rc 141) when head closes the pipe after the first line.
     line="$(pveversion 2>/dev/null | head -n 1 || true)"
   fi
+  line="$(readout_sanitize "$line")"
   if [[ -z "$line" ]]; then
     printf 'unavailable\n'
   else
@@ -261,21 +277,31 @@ readout_pve_version() {
 # readout_kernel
 # Print the running kernel release.
 readout_kernel() {
-  uname -r 2>/dev/null || printf 'unavailable\n'
+  local line=""
+  line="$(uname -r 2>/dev/null || true)"
+  line="$(readout_sanitize "$line")"
+  if [[ -z "$line" ]]; then
+    printf 'unavailable\n'
+  else
+    printf '%s\n' "$line"
+  fi
 }
 
 # readout_node_name
 # Print the short hostname of the machine running the script.
 readout_node_name() {
-  hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown\n'
+  local line=""
+  line="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+  line="$(readout_sanitize "$line")"
+  if [[ -z "$line" ]]; then
+    printf 'unknown\n'
+  else
+    printf '%s\n' "$line"
+  fi
 }
 
-# Figlet-style art for this app. A caller may override READOUT_BANNER_ART
-# before readout_banner. The shared helper does not hard-code another
-# product's banner.
-READOUT_BANNER_ART="${READOUT_BANNER_ART:-}"
-if [[ -z "$READOUT_BANNER_ART" ]]; then
-  READOUT_BANNER_ART="$(cat <<'EOF'
+# Figlet-style art for this app. Inherited READOUT_BANNER_ART is ignored.
+READOUT_BANNER_ART="$(cat <<'EOF'
   ____                 _     ____            _        _
  / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |
 | |  _| | | |/ _ \/ __| __| | |_) / _ \| '__| __/ _` | |
@@ -283,14 +309,14 @@ if [[ -z "$READOUT_BANNER_ART" ]]; then
  \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|
 EOF
 )"
-fi
 
 # readout_banner APP
 # Print an ASCII banner. APP is the product name shown under the art.
 # Art comes from READOUT_BANNER_ART so a copied helper can carry this
 # repository's figlet without depending on an external header cache.
 readout_banner() {
-  local app="${1:-App}"
+  local app
+  app="$(readout_sanitize "${1:-App}")"
   printf '\n'
   if [[ -n "${READOUT_BANNER_ART}" ]]; then
     printf '%s\n' "${READOUT_C_CYAN}${READOUT_C_BOLD}"
@@ -304,8 +330,13 @@ readout_banner() {
 # MODE is Default, Advanced, Create, or Update (or another short label).
 # NODE is the PVE hostname. Example: Using Default Install on node pve.example.com
 readout_mode() {
-  local mode="${1:-Default}"
-  local node="${2:-$(readout_node_name)}"
+  local mode node
+  mode="$(readout_sanitize "${1:-Default}")"
+  if [[ -n "${2:-}" ]]; then
+    node="$(readout_sanitize "$2")"
+  else
+    node="$(readout_node_name)"
+  fi
   printf '%sUsing %s Install on node %s%s\n' \
     "${READOUT_C_BOLD}${READOUT_C_BLUE}" "$mode" "$node" "${READOUT_C_RESET}"
 }
@@ -339,7 +370,9 @@ readout_script_sha() {
 readout_setting() {
   local icon="${1:-}"
   local label="${2:-}"
-  local value="${3:-}"
+  local value
+  value="$(readout_sanitize "${3:-}")"
+  label="$(readout_sanitize "$label")"
   if [[ -n "$icon" && "${READOUT_EMOJI}" == "1" ]]; then
     printf '%s %s%s:%s %s\n' "$icon" "${READOUT_C_BOLD}" "$label" "${READOUT_C_RESET}" "$value"
   else
@@ -387,13 +420,17 @@ readout_creating() {
 # readout_validated MESSAGE
 # A completed check: storage, template, or where defaults were saved.
 readout_validated() {
-  printf '%s%s %s%s\n' "$READOUT_C_GREEN" "$READOUT_MARK_OK" "$*" "$READOUT_C_RESET"
+  local message
+  message="$(readout_sanitize "$*")"
+  printf '%s%s %s%s\n' "$READOUT_C_GREEN" "$READOUT_MARK_OK" "$message" "$READOUT_C_RESET"
 }
 
 # readout_fail MESSAGE
 # A check or step that did not succeed. Does not exit; the caller decides.
 readout_fail() {
-  printf '%s%s %s%s\n' "$READOUT_C_RED" "$READOUT_MARK_FAIL" "$*" "$READOUT_C_RESET"
+  local message
+  message="$(readout_sanitize "$*")"
+  printf '%s%s %s%s\n' "$READOUT_C_RED" "$READOUT_MARK_FAIL" "$message" "$READOUT_C_RESET"
 }
 
 # readout_info MESSAGE
@@ -409,7 +446,7 @@ readout_info() {
 # In plain mode, or when stdout is not a terminal, the wait line is kept
 # so a log still shows that the step started.
 readout_step_start() {
-  READOUT_CURRENT_STEP="$*"
+  READOUT_CURRENT_STEP="$(readout_sanitize "$*")"
   READOUT_STEP_OPEN=1
   if [[ "${READOUT_PLAIN}" != "1" && -t 1 ]]; then
     printf '%s%s %s%s' "$READOUT_C_YELLOW" "$READOUT_MARK_WAIT" "$READOUT_CURRENT_STEP" "$READOUT_C_RESET"
@@ -430,7 +467,8 @@ readout_clear_wait_line() {
 # Turn the open wait line into a success line. MESSAGE defaults to the
 # text passed to readout_step_start.
 readout_step_ok() {
-  local message="${1:-$READOUT_CURRENT_STEP}"
+  local message
+  message="$(readout_sanitize "${1:-$READOUT_CURRENT_STEP}")"
   readout_clear_wait_line
   printf '%s%s %s%s\n' "$READOUT_C_GREEN" "$READOUT_MARK_OK" "$message" "$READOUT_C_RESET"
   READOUT_STEP_OPEN=0
@@ -440,7 +478,8 @@ readout_step_ok() {
 # readout_step_fail [MESSAGE]
 # Turn the open wait line into a failure line.
 readout_step_fail() {
-  local message="${1:-$READOUT_CURRENT_STEP}"
+  local message
+  message="$(readout_sanitize "${1:-$READOUT_CURRENT_STEP}")"
   readout_clear_wait_line
   printf '%s%s %s%s\n' "$READOUT_C_RED" "$READOUT_MARK_FAIL" "$message" "$READOUT_C_RESET"
   READOUT_STEP_OPEN=0
@@ -454,6 +493,7 @@ readout_run() {
   local message="$1"
   shift
   local rc=0
+  message="$(readout_sanitize "$message")"
   readout_step_start "$message"
   if "$@"; then
     readout_step_ok "$message"

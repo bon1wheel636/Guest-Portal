@@ -415,15 +415,13 @@ if ! grep -Fq 'readout_setting "" "Admin password" "pending"' "$setup"; then
 fi
 rm -rf "$settings_dir"
 
-# install.sh must abort when a downloaded SHA-256 does not match MANIFEST.md.
+# install.sh must abort when a SHA-256 does not match MANIFEST.md.
+# Tests use a local directory behind the explicit test flag. Production
+# downloads stay on https://raw.githubusercontent.com.
 serve="$(mktemp -d)"
 mkdir -p "${serve}/scripts/lib"
 cp "$setup" "${serve}/setup.sh"
 cp "$readout" "${serve}/scripts/lib/readout.sh"
-cp "${root}/MANIFEST.md" "${serve}/MANIFEST.md"
-# Corrupt the helper after the manifest was copied from the repo. The
-# working tree MANIFEST may be stale until the end of this change, so
-# write a matching manifest for the served files, then mismatch one hash.
 python3 - "$serve" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -435,61 +433,71 @@ for rel in ("setup.sh", "scripts/lib/readout.sh"):
     "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
 )
 PY
-port="$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$serve" >/dev/null 2>&1 &
-serve_pid=$!
-ready=0
-for _ in $(seq 1 30); do
-  if curl -sf "http://127.0.0.1:${port}/MANIFEST.md" >/dev/null; then
-    ready=1
-    break
-  fi
-  sleep 0.1
-done
-if [[ "$ready" != "1" ]]; then
-  note "FAIL local manifest server did not start"
+printf '\n# tampered\n' >> "${serve}/scripts/lib/readout.sh"
+mismatch_rc=0
+mismatch_out="$(GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$serve" bash "$install" --plain 2>&1)" || mismatch_rc=$?
+if [[ "$mismatch_rc" -eq 0 ]]; then
+  note "FAIL checksum mismatch did not abort install.sh"
   fail=1
-else
-  printf '\n# tampered\n' >> "${serve}/scripts/lib/readout.sh"
-  mismatch_rc=0
-  mismatch_out="$(GUEST_PORTAL_RAW_BASE="http://127.0.0.1:${port}" bash "$install" --plain 2>&1)" || mismatch_rc=$?
-  if [[ "$mismatch_rc" -eq 0 ]]; then
-    note "FAIL checksum mismatch did not abort install.sh"
-    fail=1
-  fi
-  if [[ "$mismatch_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
-    note "FAIL checksum mismatch message: ${mismatch_out}"
-    fail=1
-  fi
-  # Restore the helper, then drop its manifest entry.
-  cp "$readout" "${serve}/scripts/lib/readout.sh"
-  python3 - "${serve}/MANIFEST.md" <<'PY'
+fi
+if [[ "$mismatch_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL checksum mismatch message: ${mismatch_out}"
+  fail=1
+fi
+# A planted sha256sum on PATH must not make the tampered helper pass.
+fakehash="$(mktemp -d)"
+cat > "${fakehash}/sha256sum" <<'EOF'
+#!/bin/sh
+printf '%s  %s\n' "0000000000000000000000000000000000000000000000000000000000000000" "$1"
+EOF
+chmod +x "${fakehash}/sha256sum"
+planted_rc=0
+planted_out="$(PATH="${fakehash}:$PATH" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$serve" bash "$install" --plain 2>&1)" || planted_rc=$?
+if [[ "$planted_rc" -eq 0 || "$planted_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL planted sha256sum changed the install.sh hash check: ${planted_out}"
+  fail=1
+fi
+rm -rf "$fakehash"
+# Restore the helper, then drop its manifest entry.
+cp "$readout" "${serve}/scripts/lib/readout.sh"
+python3 - "${serve}/MANIFEST.md" <<'PY'
 import pathlib, sys
 pathlib.Path(sys.argv[1]).write_text(
     "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n| `setup.sh` | 1 | `00` |\n"
 )
 PY
-  missing_rc=0
-  missing_manifest_out="$(GUEST_PORTAL_RAW_BASE="http://127.0.0.1:${port}" bash "$install" --plain 2>&1)" || missing_rc=$?
-  if [[ "$missing_rc" -eq 0 ]]; then
-    note "FAIL missing MANIFEST entry did not abort install.sh"
-    fail=1
-  fi
-  if [[ "$missing_manifest_out" != *"does not match MANIFEST.md"* && "$missing_manifest_out" != *"missing from MANIFEST.md"* ]]; then
-    note "FAIL missing MANIFEST entry message: ${missing_manifest_out}"
-    fail=1
-  fi
+missing_rc=0
+missing_manifest_out="$(GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$serve" bash "$install" --plain 2>&1)" || missing_rc=$?
+if [[ "$missing_rc" -eq 0 ]]; then
+  note "FAIL missing MANIFEST entry did not abort install.sh"
+  fail=1
 fi
-kill "$serve_pid" 2>/dev/null || true
-wait "$serve_pid" 2>/dev/null || true
+if [[ "$missing_manifest_out" != *"does not match MANIFEST.md"* && "$missing_manifest_out" != *"missing from MANIFEST.md"* ]]; then
+  note "FAIL missing MANIFEST entry message: ${missing_manifest_out}"
+  fail=1
+fi
 rm -rf "$serve"
+
+# RAW_BASE override is refused unless the test flag is set, and even then
+# only https://raw.githubusercontent.com is accepted. --branch cannot combine.
+override_rc=0
+override_out="$(GUEST_PORTAL_RAW_BASE="http://192.0.2.10/guest-portal" bash "$install" --plain 2>&1)" || override_rc=$?
+if [[ "$override_rc" -eq 0 || "$override_out" != *"Refusing GUEST_PORTAL_RAW_BASE"* ]]; then
+  note "FAIL HTTP RAW_BASE override was not refused: ${override_out}"
+  fail=1
+fi
+https_rc=0
+https_out="$(GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_RAW_BASE="https://example.com/guest-portal" bash "$install" --plain 2>&1)" || https_rc=$?
+if [[ "$https_rc" -eq 0 || "$https_out" != *"only https://raw.githubusercontent.com is allowed"* ]]; then
+  note "FAIL non-allowlisted HTTPS override was not refused: ${https_out}"
+  fail=1
+fi
+branch_rc=0
+branch_out="$(GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_RAW_BASE="https://raw.githubusercontent.com/bon1wheel636/guest-portal/main" bash "$install" --branch main --plain 2>&1)" || branch_rc=$?
+if [[ "$branch_rc" -eq 0 || "$branch_out" != *"cannot be used together"* && "$branch_out" != *"together with --branch"* ]]; then
+  note "FAIL --branch combined with RAW_BASE was not refused: ${branch_out}"
+  fail=1
+fi
 
 # ERR trap from setup.sh must keep the original exit status.
 trap_src="$(awk '/^gp_readout_on_err\(\)/,/^gp_commit_pair\(\)/ {if ($0 ~ /^gp_commit_pair/) exit; print}' "$setup")"
@@ -519,6 +527,116 @@ else
     note "FAIL INT trap exit status: ${int_rc}"
     fail=1
   fi
+fi
+
+# Control characters in a printed value must not reach the terminal.
+esc_line="$(readout_setting "" "Hostname" $'guest\033portal')"
+assert_contains "$esc_line" "Hostname: guestportal" "ESC byte is stripped from a setting"
+assert_absent "$esc_line" $'\033' "setting line has no ESC byte"
+banner_override="$(READOUT_BANNER_ART='PLANTED_BANNER_ART' bash "$readout" --plain)"
+assert_absent "$banner_override" "PLANTED_BANNER_ART" "inherited READOUT_BANNER_ART is ignored"
+assert_contains "$banner_override" "____                 _     ____" "built-in banner art is still printed"
+
+# GIT_DIR must not redirect the checkout SHA.
+fake_git="$(mktemp -d)"
+git -C "$fake_git" init -q
+git -C "$fake_git" -c user.email=dev@example.com -c user.name=dev commit -q --allow-empty -m placeholder
+fake_sha="$(git -C "$fake_git" rev-parse HEAD)"
+real_sha="$(git -C "$root" rev-parse HEAD)"
+git_dir_line="$(GIT_DIR="${fake_git}/.git" GIT_WORK_TREE="$fake_git" readout_git_sha "$root")"
+assert_contains "$git_dir_line" "$real_sha" "GIT_DIR does not replace the checkout SHA"
+assert_absent "$git_dir_line" "$fake_sha" "GIT_DIR fake SHA is ignored"
+rm -rf "$fake_git"
+
+# Helper path checks on a copied checkout. Placeholders only.
+copy_checkout() {
+  local dest="$1"
+  mkdir -p "${dest}/scripts/lib"
+  cp "$setup" "${dest}/setup.sh"
+  cp "$readout" "${dest}/scripts/lib/readout.sh"
+  cp "${root}/MANIFEST.md" "${dest}/MANIFEST.md"
+  chmod 755 "${dest}/setup.sh" "${dest}/scripts" "${dest}/scripts/lib"
+  chmod 644 "${dest}/scripts/lib/readout.sh" "${dest}/MANIFEST.md"
+}
+refuse_helper() {
+  local label="$1"
+  local dir="$2"
+  local out=""
+  out="$(TERM=xterm bash "${dir}/setup.sh" --plain 2>&1 || true)"
+  if [[ "$out" == *"PLANTED_READOUT_HELPER"* || "$out" == *"Guest Portal"* && "$out" != *"Missing scripts/lib/readout.sh"* && "$out" != *"does not match MANIFEST.md"* ]]; then
+    note "FAIL ${label}: ${out}"
+    fail=1
+  fi
+}
+
+sym_dir="$(mktemp -d)"
+copy_checkout "$sym_dir"
+rm -rf "${sym_dir}/scripts/lib"
+mkdir -p "${sym_dir}/planted"
+cat > "${sym_dir}/planted/readout.sh" <<'EOF'
+printf 'PLANTED_READOUT_HELPER\n'
+readout_init() { :; }
+EOF
+ln -s "${sym_dir}/planted" "${sym_dir}/scripts/lib"
+refuse_helper "symlinked scripts/lib" "$sym_dir"
+rm -rf "$sym_dir"
+
+ww_dir="$(mktemp -d)"
+copy_checkout "$ww_dir"
+chmod 666 "${ww_dir}/scripts/lib/readout.sh"
+refuse_helper "world-writable readout.sh" "$ww_dir"
+rm -rf "$ww_dir"
+
+gw_dir="$(mktemp -d)"
+copy_checkout "$gw_dir"
+chmod 775 "${gw_dir}/scripts"
+refuse_helper "group-writable scripts directory" "$gw_dir"
+rm -rf "$gw_dir"
+
+# BASH_ENV and an exported function must not survive into helper loading.
+env_dir="$(mktemp -d)"
+copy_checkout "$env_dir"
+cat > "${env_dir}/bash_env" <<'EOF'
+source() { printf 'PLANTED_SOURCE_FUNCTION\n'; }
+command() { printf 'PLANTED_COMMAND_FUNCTION\n'; }
+EOF
+bash_env_out="$(BASH_ENV="${env_dir}/bash_env" TERM=xterm bash "${env_dir}/setup.sh" --plain 2>&1 || true)"
+if [[ "$bash_env_out" == *"PLANTED_SOURCE_FUNCTION"* || "$bash_env_out" == *"PLANTED_COMMAND_FUNCTION"* ]]; then
+  note "FAIL BASH_ENV function override survived startup"
+  fail=1
+fi
+exported_fn_out="$(
+  # shellcheck disable=SC2317
+  source() { printf 'PLANTED_SOURCE_FUNCTION\n'; }
+  export -f source
+  TERM=xterm bash "${env_dir}/setup.sh" --plain 2>&1 || true
+)"
+if [[ "$exported_fn_out" == *"PLANTED_SOURCE_FUNCTION"* ]]; then
+  note "FAIL exported source function survived startup"
+  fail=1
+fi
+rm -rf "$env_dir"
+
+# Secrets must not appear on a bash -x trace when masking is wrapped the
+# same way setup.sh wraps secret reads.
+trace_out="$(bash -x -c 'source "$1"; set +x; readout_mask_secret "trace-secret-value"' bash "$readout" 2>&1)"
+assert_absent "$trace_out" "trace-secret-value" "bash -x does not print the masked secret"
+if ! grep -q 'gp_xtrace_off' "$setup"; then
+  note "FAIL setup.sh does not turn off bash -x around secrets"
+  fail=1
+fi
+if ! grep -q 'readout_sanitize' "$setup"; then
+  note "FAIL setup.sh completion path does not sanitize the hostname"
+  fail=1
+fi
+# shellcheck disable=SC2016
+if grep -q 'PASS_B64=$ADMIN_PASS_B64' "$setup" || grep -q 'SMB_P_B64=$SMB_PASS_B64' "$setup"; then
+  note "FAIL setup.sh still puts a base64 secret on the pct exec argument list"
+  fail=1
+fi
+if ! grep -q 'umask 077' "$install"; then
+  note "FAIL install.sh does not set umask 077"
+  fail=1
 fi
 
 if [[ "$fail" -ne 0 ]]; then
