@@ -50,7 +50,7 @@ All notable changes to this project will be documented here.
 - **Overnight Smart Home.** Newly seeded overnight types start with Smart Home off. Existing saved guest types keep the permissions already stored.
 - **Uploads.** Guest pages send the HttpOnly visit cookie. API clients may send `X-Guest-Token`. Query-string `?token=` is rejected.
 - **Restore.** After extracting a config backup, `chmod 700 /etc/guest-portal` and `chmod 600` the secret files. See [BACKUP.md](BACKUP.md).
-- **Install.** Download the tagged `install.sh`, check its SHA-256, then run it. The installer downloads `setup.sh` from the same tag and refuses to run it unless the SHA-256 matches `MANIFEST.md`. See the README.
+- **Install.** Use the `curl | bash` one-liner, or download the tagged `install.sh`, check its SHA-256, then run it. The installer downloads the pinned release tarball, refuses to extract it unless the SHA-256 matches the hash in `install.sh`, and runs the extracted `setup.sh` with a clean environment. See the README.
 - **Admin password.** New passwords must be at least 12 characters. Existing shorter passwords still sign in until they are changed.
 
 ### Fixed
@@ -78,9 +78,8 @@ All notable changes to this project will be documented here.
 - NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
 - SMB credential files are created with `install -m 600`.
 - `guest-portal.service` sets `UMask=0077`.
-- `install.sh` re-execs under `env -i` when the environment is not the allowlist, including when `BASH_ENV` is set. The child decides from that environment alone. It ignores `GP_INSTALLER_CLEAN`, `GP_INSTALL_DIR`, and `GP_INSTALL_COPY`, and it does not delete a caller-supplied path.
-- When `install.sh` is started with `bash -c`, the parent copies the command into a temp directory, runs the child in the foreground, and removes that directory on exit, failure, or interrupt. The child inherits stdin, stdout, and stderr.
-- `install.sh` is parsed completely before `main` runs, so `curl | bash` cannot execute later terminal input as shell commands. Interactive prompts read `/dev/tty` only after that device opens, and they fall back to the non-interactive path when it does not.
+- `install.sh` is a verify-then-run bootstrap. It unsets `BASH_ENV` and `ENV`, resets `PATH`, downloads the pinned release tarball into a temp directory, checks the tarball SHA-256 before extracting, and removes that directory on exit, failure, or interrupt. It runs the extracted `setup.sh` under `env -i` with stdin closed, so leftover pipe bytes cannot become answers and `BASH_ENV`, `ENV`, and exported functions do not carry over.
+- Setup prompts read only from `/dev/tty`, and only after that device opens. Without a terminal, setup warns and continues on the non-interactive path.
 - The proxy prompt stops when stdin closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
 
 ## [1.4.3] - 2026-12-26

@@ -84,26 +84,17 @@ gp_tty_can_open() {
 }
 
 # Read one interactive answer into the named variable.
-# A terminal stdin is read directly. Otherwise a piped answer is read from
-# stdin when one is present. Leftover script bytes are not used: if stdin is
-# at EOF, the prompt reads /dev/tty when that device opens, and otherwise
-# warns and returns 1 so the caller can take the non-interactive path.
+# Prompts read only from /dev/tty, and only after that device opens.
+# stdin is never used, so leftover pipe bytes cannot become answers.
+# Without a terminal, warn and return 1 so the caller can take the
+# non-interactive path.
 gp_read_reply() {
   local __gp_var="$1"
   local __gp_silent="${2:-0}"
   local __gp_prompt="${3:-}"
   local __gp_line=""
 
-  if [[ -t 0 ]]; then
-    if [[ "$__gp_silent" == 1 ]]; then
-      IFS= read -r -s -p "$__gp_prompt" __gp_line || __gp_line=""
-    else
-      IFS= read -r -p "$__gp_prompt" __gp_line || __gp_line=""
-    fi
-  elif IFS= read -r __gp_line; then
-    # A piped answer. An exhausted pipe or /dev/null returns immediately.
-    :
-  elif gp_tty_can_open; then
+  if gp_tty_can_open; then
     if [[ "$__gp_silent" == 1 ]]; then
       IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty || __gp_line=""
     else
