@@ -57,7 +57,8 @@ assert_not_contains() {
   fi
 }
 
-# shellcheck source=/dev/null
+# Follow the admin command so helpers it defines count as used here.
+# shellcheck source=updateguest.sh
 source "$CLI"
 
 # Every sudo test changes system state or runs code as root. Run them only
@@ -71,7 +72,7 @@ test_version_files_match() {
   local pkg script
   pkg="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORKSPACE}/package.json" | head -n 1)"
   script="$(sed -n 's/^GUEST_PORTAL_VERSION="\([^"]*\)".*/\1/p' "$CLI" | head -n 1)"
-  assert_eq "package.json version is 1.4.0" "1.4.0" "$pkg"
+  assert_eq "package.json version is 1.4.2" "1.4.2" "$pkg"
   assert_eq "script fallback version matches package.json" "$pkg" "$script"
 }
 
@@ -83,7 +84,7 @@ test_help_and_version_without_root() {
   assert_contains "help lists status" "$help" "updateguest status"
   assert_not_contains "help does not re-exec sudo" "$help" "Re-running with sudo"
   version="$(bash "$CLI" --version)"
-  assert_contains "version prints the fallback" "$version" "updateguest 1.4.0"
+  assert_contains "version prints the fallback" "$version" "updateguest 1.4.2"
   assert_not_contains "version does not re-exec sudo" "$version" "Re-running with sudo"
 
   local app settings out
@@ -519,7 +520,11 @@ test_security_pass() {
   assert_contains "password hash clears NODE_OPTIONS" "$body" "NODE_OPTIONS="
   assert_contains "password hash clears NODE_PATH" "$body" "NODE_PATH="
   assert_contains "password hash runs as the service user" "$body" "run_as_app_user"
+  # The needle is the literal checkout path from the old hash command.
+  # shellcheck disable=SC2016
   assert_not_contains "password hash does not run node inside the checkout" "$body" 'cd "${APP_PATH}"'
+  # The grep pattern is the literal installer snippet, including the escaped dollar.
+  # shellcheck disable=SC2016
   if grep -q 'bash "\$script"' setup.sh scripts/setup-container.sh \
     || grep -q '/tmp/guest-portal-updateguest.sh' scripts/setup-container.sh setup.sh \
     || grep -q 'bash /opt/guest-portal/scripts/updateguest.sh' DEPLOY.md; then
@@ -1513,6 +1518,8 @@ test_manifest_blob_check() {
   manifest="${dir}/MANIFEST.md"
   printf 'marker\n' > "$file"
   sum="$(sha256sum "$file" | awk '{print $1}')"
+  # Backticks are literal MANIFEST.md markup in this fixture row.
+  # shellcheck disable=SC2016
   printf '| `%s` | 7 | `%s` |\n' "scripts/updateguest.sh" "$sum" > "$manifest"
   if gp_manifest_blob_ok "$file" "scripts/updateguest.sh" "$manifest"; then
     pass "MANIFEST SHA-256 accepts the matching file"
@@ -1527,9 +1534,14 @@ test_manifest_blob_check() {
   fi
   rm -rf "$dir"
   if grep -q 'GUEST_PORTAL_BOOTSTRAP_REF:-v1.4.0' setup.sh scripts/setup-container.sh \
-    && grep -q 'SHA-256 does not match MANIFEST.md' setup.sh scripts/setup-container.sh \
-    && grep -q 'guest-portal/${var_bootstrap_ref}' setup.sh scripts/setup-container.sh; then
-    pass "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
+    && grep -q 'SHA-256 does not match MANIFEST.md' setup.sh scripts/setup-container.sh; then
+    # The URL fragment is the literal ${var_bootstrap_ref} text in the installers.
+    # shellcheck disable=SC2016
+    if grep -q 'guest-portal/${var_bootstrap_ref}' setup.sh scripts/setup-container.sh; then
+      pass "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
+    else
+      fail "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
+    fi
   else
     fail "bootstrap downloads are pinned to v1.4.0 and checked against MANIFEST"
   fi
@@ -1792,13 +1804,18 @@ test_bootstrap_ref_shape() {
   for script in setup.sh scripts/setup-container.sh; do
     dir="$(mktemp -d)"
     sed -n '/^gp_bootstrap_ref()/,/^}/p' "$script" > "$dir/fn.sh"
+    # The inner bash -c script must expand $1 in the child, not here.
+    # shellcheck disable=SC2016
     out="$(env -u GUEST_PORTAL_BOOTSTRAP_REF bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" 2>"$dir/err")"
     assert_eq "${script} defaults to v1.4.0" "v1.4.0" "$out"
+    # shellcheck disable=SC2016
     out="$(GUEST_PORTAL_BOOTSTRAP_REF=v2.0.1 bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh")"
     assert_eq "${script} accepts a vX.Y.Z tag" "v2.0.1" "$out"
+    # shellcheck disable=SC2016
     out="$(GUEST_PORTAL_BOOTSTRAP_REF="$sha" bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh")"
     assert_eq "${script} accepts a 40-character SHA" "$sha" "$out"
     set +e
+    # shellcheck disable=SC2016
     out="$(GUEST_PORTAL_BOOTSTRAP_REF=main bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" 2>&1)"
     status=$?
     set -e
@@ -1809,6 +1826,7 @@ test_bootstrap_ref_shape() {
     fi
     assert_contains "${script} refusal names the allowed forms" "$out" "40-character commit SHA"
     set +e
+    # shellcheck disable=SC2016
     GUEST_PORTAL_BOOTSTRAP_REF=v1.4 bash -c 'msg_error() { printf "%s\n" "$1" >&2; }; source "$1"; gp_bootstrap_ref' bash "$dir/fn.sh" >/dev/null 2>&1
     status=$?
     set -e

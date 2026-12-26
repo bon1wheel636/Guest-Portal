@@ -16,7 +16,7 @@ APP_USER="guestportal"
 APP_GROUP="guestportal"
 LEGACY_DIR="/root/guest-portal"
 SERVICE_NAME="guest-portal"
-GUEST_PORTAL_VERSION="1.4.0"
+GUEST_PORTAL_VERSION="1.4.2"
 # Directory containing this script. /usr/local/bin when the command is installed,
 # scripts/ when it is run from a checkout.
 GP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -496,6 +496,8 @@ gp_migrate_checkout_settings() {
     warn "Ignoring ${old}: it could not be read without following a symlink."
     return 0
   fi
+  # Literal $( and backticks are refused in settings.local.
+  # shellcheck disable=SC2016
   case "$body" in
     *'$('*|*'`'*)
       warn "Ignoring ${old}: unsafe contents were not migrated."
@@ -1181,6 +1183,8 @@ gp_remove_upstream_deleted_files() {
     rm -f "$old" "$new"
     return 1
   fi
+  # The loop reads the old tree list; cleanup happens after the redirect ends.
+  # shellcheck disable=SC2094
   while IFS= read -r -d '' path || [[ -n "$path" ]]; do
     [[ -n "$path" ]] || continue
     case "$path" in
@@ -1193,9 +1197,15 @@ gp_remove_upstream_deleted_files() {
     dest="${APP_PATH}/${path}"
     case "$dest" in
       "${APP_PATH}/"*) ;;
-      *) rm -f "$old" "$new"; return 1 ;;
+      *)
+        # Temp lists are removed after this refusal; the redirect still holds $old.
+        # shellcheck disable=SC2094
+        rm -f "$old" "$new"
+        return 1
+        ;;
     esac
     if [[ -L "$dest" || -f "$dest" ]]; then
+      # shellcheck disable=SC2094
       rm -f -- "$dest" || { rm -f "$old" "$new"; return 1; }
     fi
     parent="$(dirname "$dest")"
@@ -1235,9 +1245,13 @@ gp_manifest_blob_ok() {
   local manifest="$3"
   local line expect got needle
   [[ -f "$file" && ! -L "$file" && -f "$manifest" && ! -L "$manifest" ]] || return 1
+  # The manifest row is matched as a literal `| `path` |` cell.
+  # shellcheck disable=SC2016
   needle="$(printf '| `%s` |' "$relpath")"
   line="$(grep -F -- "$needle" "$manifest" | head -n 1 || true)"
   [[ -n "$line" ]] || return 1
+  # Backticks in the sed script are literal MANIFEST.md markup.
+  # shellcheck disable=SC2016
   expect="$(printf '%s\n' "$line" | sed -n 's/.*`\([0-9a-f]\{64\}\)`.*/\1/p')"
   [[ "$expect" =~ ^[0-9a-f]{64}$ ]] || return 1
   got="$(sha256sum "$file" | awk 'NR==1 { print $1 }')"
@@ -1575,6 +1589,8 @@ hash_admin_password() {
   }
   hash="$(
     cd /
+    # Single quotes keep the remote env expansions for the service-user shell.
+    # shellcheck disable=SC2016
     ADMIN_PASS="$password" APP_PATH="$APP_PATH" NODE_BIN="$node_bin" run_as_app_user \
       'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 10).then(function (h) { process.stdout.write(h); })"'
   )"
