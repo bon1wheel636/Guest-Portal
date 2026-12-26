@@ -37,6 +37,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
       - name: Run shellcheck
         run: timeout 120 shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/lib/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
+      - name: Release tarball pin
+        run: |
+          bash scripts/build-release-tarball.sh /tmp/Guest-Portal-v1.5.0.tar.gz
+          got="$(sha256sum /tmp/Guest-Portal-v1.5.0.tar.gz)"
+          got="${got%% *}"
+          pin="$(sed -n 's/^GP_TARBALL_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)"
+          if [[ -z "$pin" || "$got" != "$pin" ]]; then
+            echo "Release tarball SHA-256 ${got} does not match install.sh pin ${pin:-missing}"
+            exit 1
+          fi
       - name: NAS quoting and control-character checks
         run: timeout 60 bash scripts/test-nas-quoting.sh
       - name: trustedProxy upgrade checks

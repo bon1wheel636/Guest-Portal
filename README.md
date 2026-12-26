@@ -74,7 +74,11 @@ bash install.sh --dry-run
 bash install.sh --update <ctid>
 ```
 
-`install.sh` downloads the pinned `v1.5.0` release tarball, checks its SHA-256, and only then extracts it. It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer.
+`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer.
+
+### Security notes
+
+The caller environment is assumed trusted. A root shell that already exports `BASH_ENV`, `ENV`, or functions can run code before `install.sh` starts. The installer still unsets imported functions and aliases, calls tools by absolute path, and uses bash builtins for `read` and `exit` as defense-in-depth.
 
 The installer prints a standard LXC build readout. Pass `--plain`, or set `NO_COLOR`, for logs. Sample output, with placeholders only:
 

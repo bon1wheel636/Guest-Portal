@@ -78,9 +78,11 @@ All notable changes to this project will be documented here.
 - NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
 - SMB credential files are created with `install -m 600`.
 - `guest-portal.service` sets `UMask=0077`.
-- `install.sh` is a verify-then-run bootstrap. It unsets `BASH_ENV` and `ENV`, resets `PATH`, downloads the pinned release tarball into a temp directory, checks the tarball SHA-256 before extracting, and removes that directory on exit, failure, or interrupt. It runs the extracted `setup.sh` under `env -i` with stdin closed, so leftover pipe bytes cannot become answers and `BASH_ENV`, `ENV`, and exported functions do not carry over.
-- Setup prompts read only from `/dev/tty`, and only after that device opens. Without a terminal, setup warns and continues on the non-interactive path.
-- The proxy prompt stops when stdin closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
+- `install.sh` is a verify-then-run bootstrap. It unsets imported functions and aliases, unsets `BASH_ENV` and `ENV`, resets `PATH`, downloads the pinned release tarball into a temp directory, checks the tarball SHA-256 before extracting, and removes that directory on exit, failure, or interrupt. Setup runs only after that hash matches. It runs the extracted `setup.sh` under `env -i` with stdin closed, so leftover pipe bytes cannot become answers.
+- The caller environment is assumed trusted. Unsetting functions, absolute tool paths, and bash builtins are defense-in-depth for a root shell that already controls `BASH_ENV`.
+- The release must upload `Guest-Portal-v1.5.0.tar.gz`, built by `scripts/build-release-tarball.sh` from the tree without `install.sh`. CI rebuilds that tarball and fails if its SHA-256 differs from the pin in `install.sh`.
+- Setup prompts, including the trusted-proxy prompt, read only from `/dev/tty`, and only after that device opens. Without a terminal, setup warns and continues on the non-interactive path. `updateguest` prompts use the same terminal rule.
+- The proxy prompt stops when the terminal closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
 
 ## [1.4.3] - 2026-12-26
 

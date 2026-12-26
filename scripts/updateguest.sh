@@ -1500,8 +1500,37 @@ require_app() {
   fi
 }
 
+# Open /dev/tty only in a subshell, so a failed open cannot replace stdin.
+gp_tty_can_open() {
+  ( exec 3</dev/tty ) 2>/dev/null
+}
+
+# Read one prompt from /dev/tty. stdin is not used.
+gp_read_tty() {
+  local __gp_var="$1"
+  local __gp_silent="${2:-0}"
+  local __gp_prompt="${3:-}"
+  local __gp_line=""
+  if ! gp_tty_can_open; then
+    printf -v "$__gp_var" '%s' ""
+    return 1
+  fi
+  if [[ "$__gp_silent" == 1 ]]; then
+    if ! IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty; then
+      printf -v "$__gp_var" '%s' ""
+      return 1
+    fi
+  else
+    if ! IFS= read -r -p "$__gp_prompt" __gp_line </dev/tty; then
+      printf -v "$__gp_var" '%s' ""
+      return 1
+    fi
+  fi
+  printf -v "$__gp_var" '%s' "$__gp_line"
+}
+
 require_terminal() {
-  if [[ -t 0 ]]; then
+  if gp_tty_can_open; then
     return 0
   fi
   log "This action needs a terminal."
@@ -1602,7 +1631,7 @@ gp_configure_trusted_proxy() {
     return 0
   fi
 
-  if [[ "$ASSUME_YES" == "true" || ! -t 0 || ! -t 1 ]]; then
+  if [[ "$ASSUME_YES" == "true" ]] || ! gp_tty_can_open; then
     gp_warn_trusted_proxy_loopback
     return 0
   fi
@@ -1612,7 +1641,8 @@ gp_configure_trusted_proxy() {
   local answer=""
   local tries=0
   while true; do
-    if ! read -r -p "trustedProxy: " answer; then
+    answer=""
+    if ! gp_read_tty answer 0 "trustedProxy: "; then
       log "No proxy address was entered. Leaving trustedProxy loopback-only."
       gp_warn_trusted_proxy_loopback
       return 0
@@ -1642,8 +1672,8 @@ confirm_action() {
     return 0
   fi
   require_terminal
-  local confirm
-  read -r -p "${prompt} [y/N] " confirm
+  local confirm=""
+  gp_read_tty confirm 0 "${prompt} [y/N] " || true
   [[ "${confirm,,}" == "y" ]]
 }
 
@@ -1763,20 +1793,23 @@ prompt_new_admin_account() {
   else
     log "No admin user is saved."
   fi
-  read -r -p "New username [${current:-admin}]: " username
+  username=""
+  gp_read_tty username 0 "New username [${current:-admin}]: " || true
   username="${username:-${current:-admin}}"
   if ! valid_admin_username "$username"; then
     log "Username must be 3-50 letters, numbers, underscores, or hyphens."
     return 1
   fi
   while true; do
-    read -r -s -p "New password: " password
+    password=""
+    gp_read_tty password 1 "New password: " || true
     printf '\n'
     if [[ "${#password}" -lt 12 ]]; then
       log "Password must be at least 12 characters."
       continue
     fi
-    read -r -s -p "Confirm password: " confirm
+    confirm=""
+    gp_read_tty confirm 1 "Confirm password: " || true
     printf '\n'
     if [[ "$password" == "$confirm" ]]; then
       break
@@ -2045,8 +2078,8 @@ run_admin() {
     log "  3) Restart the service to clear a sign-in lockout"
     log "  4) Back"
     log ""
-    local choice
-    read -r -p "Select [1-4]: " choice
+    local choice=""
+    gp_read_tty choice 0 "Select [1-4]: " || true
     case "$choice" in
       1)
         if prompt_new_admin_account; then
@@ -2147,8 +2180,8 @@ run_menu() {
     log "  6) Show status"
     log "  7) Exit"
     log ""
-    local choice
-    read -r -p "Select [1-7]: " choice
+    local choice=""
+    gp_read_tty choice 0 "Select [1-7]: " || true
     case "$choice" in
       1) run_update || true ;;
       2) run_update --dry-run || true ;;

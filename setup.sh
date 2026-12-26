@@ -96,9 +96,15 @@ gp_read_reply() {
 
   if gp_tty_can_open; then
     if [[ "$__gp_silent" == 1 ]]; then
-      IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty || __gp_line=""
+      if ! IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty; then
+        printf -v "$__gp_var" '%s' ""
+        return 1
+      fi
     else
-      IFS= read -r -p "$__gp_prompt" __gp_line </dev/tty || __gp_line=""
+      if ! IFS= read -r -p "$__gp_prompt" __gp_line </dev/tty; then
+        printf -v "$__gp_var" '%s' ""
+        return 1
+      fi
     fi
   else
     echo "No terminal is available for prompts. Continuing with the non-interactive path." >&2
@@ -1588,10 +1594,11 @@ gp_validate_setup_proxy() {
 
 # Prints the normalized proxy. Returns 0 when valid, 2 when the user skips,
 # and 1 when a non-interactive value is refused. Writes nothing to config.
+# Interactive answers come from /dev/tty through gp_read_reply. stdin is not used.
 gp_prompt_trusted_proxy() {
   local answer="${1:-}"
   local normalized=""
-  if [[ ! -t 0 || ! -t 1 ]]; then
+  if ! gp_tty_can_open; then
     if [[ -z "${answer// }" ]]; then
       gp_warn_setup_proxy_skip
       return 2
@@ -1607,7 +1614,8 @@ gp_prompt_trusted_proxy() {
   local tries=0
   while true; do
     if [[ -z "${answer// }" ]]; then
-      if ! read -r -p "  Reverse proxy IP or CIDR (example 192.0.2.8, blank or skip to leave loopback): " answer; then
+      answer=""
+      if ! gp_read_reply answer 0 "  Reverse proxy IP or CIDR (example 192.0.2.8, blank or skip to leave loopback): "; then
         echo -e "${INFO}${YW}No proxy address was entered. listenHost and trustedProxy were left unchanged.${CL}" >&2
         gp_warn_setup_proxy_skip
         return 2

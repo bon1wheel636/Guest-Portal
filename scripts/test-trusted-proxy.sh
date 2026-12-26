@@ -204,6 +204,8 @@ INFO=""
 YW=""
 # shellcheck disable=SC2034
 CL=""
+eval "$(sed -n '/^gp_tty_can_open()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_read_reply()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_warn_setup_proxy_skip()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_validate_setup_proxy()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_prompt_trusted_proxy()/,/^}/p' "$SETUP")"
@@ -233,6 +235,8 @@ if pid == 0:
     os.environ["GP_TRUSTED_PROXY_HELPER"] = os.environ["ROOT"] + "/security-helpers.js"
     os.execvp("bash", ["bash", "-c", r'''
 INFO= YW= CL=
+eval "$(sed -n '/^gp_tty_can_open()/,/^}/p' "$SETUP")"
+eval "$(sed -n '/^gp_read_reply()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_warn_setup_proxy_skip()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_validate_setup_proxy()/,/^}/p' "$SETUP")"
 eval "$(sed -n '/^gp_prompt_trusted_proxy()/,/^}/p' "$SETUP")"

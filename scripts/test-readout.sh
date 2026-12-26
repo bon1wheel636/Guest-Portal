@@ -841,17 +841,17 @@ ok_hash="${ok_hash%% *}"
 
 bash_env_file="$(mktemp)"
 cat > "$bash_env_file" <<'EOF'
-main() { printf 'PLANTED_MAIN\n'; exit 0; }
-readonly -f main
-sha256sum() { printf 'PLANTED_HASH\n'; return 0; }
+exit() { printf 'PLANTED_EXIT\n'; return 0; }
+readonly -f exit
+read() { printf 'PLANTED_READ\n'; return 0; }
+readonly -f read
+sha256sum() { printf '%s  planted\n' "0000000000000000000000000000000000000000000000000000000000000000"; return 0; }
 readonly -f sha256sum
-gp_read_reply() { printf 'PLANTED_PROMPT\n'; }
-readonly -f gp_read_reply
 EOF
 bash_env_rc=0
-bash_env_out="$(BASH_ENV="$bash_env_file" GUEST_PORTAL_INSTALL_TEST=1 GP_INSTALL_TARBALL="$ok_tar" GP_INSTALL_TARBALL_SHA256="$ok_hash" bash "$install" --plain 2>&1)" || bash_env_rc=$?
-if [[ "$bash_env_rc" -ne 0 || "$bash_env_out" != *"SETUP_RAN"* || "$bash_env_out" == *"PLANTED_MAIN"* || "$bash_env_out" == *"PLANTED_FUNCTION"* || "$bash_env_out" == *"PLANTED_HASH"* ]]; then
-  note "FAIL BASH_ENV readonly functions changed install.sh: ${bash_env_out}"
+bash_env_out="$(BASH_ENV="$bash_env_file" GUEST_PORTAL_INSTALL_TEST=1 GP_INSTALL_TARBALL="$ok_tar" GP_INSTALL_TARBALL_SHA256="0000000000000000000000000000000000000000000000000000000000000000" bash "$install" --plain 2>&1)" || bash_env_rc=$?
+if [[ "$bash_env_rc" -eq 0 || "$bash_env_out" != *"SHA-256 does not match the pinned hash"* || "$bash_env_out" == *"SETUP_RAN"* || "$bash_env_out" == *"PLANTED_EXIT"* || "$bash_env_out" == *"PLANTED_READ"* ]]; then
+  note "FAIL BASH_ENV exit/read/sha256sum overrides bypassed the checksum refusal: ${bash_env_out}"
   fail=1
 fi
 
@@ -939,6 +939,74 @@ if printf '%s\n' "$pty_out" | grep -qx 'INJECTED_OUTPUT'; then
   note "FAIL typed terminal text was executed as shell: ${pty_out}"
   fail=1
 fi
+# The trusted-proxy prompt, under the real installer path, reads the tty.
+proxy_setup="$(mktemp)"
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' 'INFO=""' 'YW=""' 'CL=""'
+  sed -n '/^gp_tty_can_open()/,/^}/p' "$setup"
+  sed -n '/^gp_read_reply()/,/^}/p' "$setup"
+  sed -n '/^gp_warn_setup_proxy_skip()/,/^}/p' "$setup"
+  cat <<'EOF'
+gp_validate_setup_proxy() { printf '%s' "$1"; }
+EOF
+  sed -n '/^gp_prompt_trusted_proxy()/,/^}/p' "$setup"
+  cat <<'EOF'
+proxy_answer=""
+if proxy_answer="$(gp_prompt_trusted_proxy "")"; then
+  printf 'PROXY:%s\n' "$proxy_answer"
+else
+  printf 'PROXY_SKIP\n'
+fi
+EOF
+} > "$proxy_setup"
+proxy_tar="$(mktemp)"
+make_fixture_tarball "$proxy_tar" "$proxy_setup"
+proxy_hash="$(sha256sum -- "$proxy_tar")"
+proxy_hash="${proxy_hash%% *}"
+proxy_pty_out="$(
+  INSTALL="$install" PROXY_TAR="$proxy_tar" PROXY_HASH="$proxy_hash" timeout 20 python3 - <<'PY'
+import os, pty, select, signal, sys, time
+deadline = time.time() + 12
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["GUEST_PORTAL_INSTALL_TEST"] = "1"
+    os.environ["GP_INSTALL_TARBALL"] = os.environ["PROXY_TAR"]
+    os.environ["GP_INSTALL_TARBALL_SHA256"] = os.environ["PROXY_HASH"]
+    os.execvp("bash", ["bash", os.environ["INSTALL"], "--plain"])
+chunks = []
+sent = False
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.3)
+    if ready:
+        try:
+            data = os.read(fd, 1024)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    text = b"".join(chunks)
+    if not sent and b"Reverse proxy" in text:
+        os.write(fd, b"192.0.2.8\n")
+        sent = True
+    waited, _status = os.waitpid(pid, os.WNOHANG)
+    if waited == pid:
+        break
+else:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    sys.stderr.write("trusted-proxy pty install timed out\n")
+    sys.exit(1)
+sys.stdout.buffer.write(b"".join(chunks))
+PY
+)" || proxy_pty_rc=$?
+proxy_pty_rc=${proxy_pty_rc:-0}
+if [[ "$proxy_pty_out" != *"PROXY:192.0.2.8"* ]]; then
+  note "FAIL trusted-proxy prompt did not read the typed tty answer: ${proxy_pty_out}"
+  fail=1
+fi
+rm -f "$proxy_setup" "$proxy_tar"
 
 # The parent removes its temp directory after success, failure, and SIGINT.
 install_dirs() {
