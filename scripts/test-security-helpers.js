@@ -10,6 +10,7 @@ const {
   listenHostFromConfig,
   trustProxySetting,
   hostnameLooksBlocked,
+  clientIpMatches,
   signUnifiClientCookie,
   verifyUnifiClientCookie,
   tokensMatch,
@@ -42,6 +43,32 @@ function main() {
   assert.strictEqual(hostnameLooksBlocked('localhost'), true);
   assert.strictEqual(hostnameLooksBlocked('169.254.1.1'), true);
   assert.strictEqual(hostnameLooksBlocked('hass.example'), false);
+  assert.strictEqual(hostnameLooksBlocked('192.0.2.10'), false);
+
+  const blockedHosts = [
+    '127.0.0.2',
+    '2130706434',
+    '0.0.0.0',
+    '::',
+    '[::]',
+    '::ffff:127.0.0.1',
+    '[::ffff:127.0.0.1]',
+    '::ffff:7f00:1',
+    '[::ffff:7f00:1]',
+    '::ffff:a9fe:a9fe',
+    '[::ffff:a9fe:a9fe]',
+    'fe90::1',
+    '[fe90::1]',
+    'febf::1',
+    '[febf::1]'
+  ];
+  for (const host of blockedHosts) {
+    assert.strictEqual(hostnameLooksBlocked(host), true, host);
+  }
+
+  assert.strictEqual(clientIpMatches('127.0.0.1', '::ffff:127.0.0.1'), true);
+  assert.strictEqual(clientIpMatches('127.0.0.1', '192.0.2.50'), false);
+  assert.strictEqual(clientIpMatches('127.0.0.1', ''), false);
 
   const secret = 'a'.repeat(64);
   const cookie = signUnifiClientCookie(secret, 'aa:bb:cc:dd:ee:ff', Date.now() + 60000);
@@ -67,7 +94,13 @@ function main() {
     tlsInsecure: false,
     tlsFingerprint: 'aa'.repeat(32)
   });
-  assert.strictEqual(typeof pinned.checkServerIdentity, 'function');
+  assert.strictEqual(pinned.rejectUnauthorized, false);
+  assert.strictEqual(pinned.pinned, 'aa'.repeat(32));
+  const pinnedInsecure = tlsRequestOptions({
+    tlsInsecure: true,
+    tlsFingerprint: 'bb'.repeat(32)
+  });
+  assert.strictEqual(pinnedInsecure.pinned, 'bb'.repeat(32));
   assert.throws(() => normalizeFingerprint('abcd'), /SHA-256/);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-sec-'));

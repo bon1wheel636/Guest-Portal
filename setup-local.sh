@@ -87,6 +87,8 @@ ADMIN_USER="$ADMIN_USER" ADMIN_HASH="$ADMIN_HASH" node -e "
   fs.writeFileSync('$CONFIG_DIR/config.json', JSON.stringify(config, null, 2), { mode: 0o600 });
 "
 chmod 600 "$CONFIG_DIR/config.json" 2>/dev/null || sudo chmod 600 "$CONFIG_DIR/config.json"
+# The admin hash is set, so a leftover first-run token must not remain usable.
+rm -f "$CONFIG_DIR/setup-token" 2>/dev/null || sudo rm -f "$CONFIG_DIR/setup-token"
 
 # Create storage.json if it doesn't exist
 if [ ! -f "$CONFIG_DIR/storage.json" ]; then

@@ -46,7 +46,8 @@ const {
   signUnifiClientCookie,
   verifyUnifiClientCookie,
   securityHeaders,
-  corsOriginAllowed
+  corsOriginAllowed,
+  clientIpMatches
 } = require('./security-helpers');
 const { checkUrlReachability } = require('./url-check');
 const {
@@ -532,7 +533,12 @@ function setUnifiClientCookie(res, req, mac) {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-async function verifyControllerClient(mac) {
+function unifiAllowNatClientIp() {
+  // NAT fallback is off unless the admin explicitly opts in.
+  return config.unifiAllowNatClientIp === true;
+}
+
+async function verifyControllerClient(mac, req) {
   const clientMac = normalizeMac(mac);
   if (!clientMac) {
     return { ok: false, status: 400, message: 'A verified guest Wi-Fi client is required.' };
@@ -551,6 +557,15 @@ async function verifyControllerClient(mac) {
       mac: clientMac
     });
     if (!result || result.state === 'not-seen') {
+      return {
+        ok: false,
+        status: 403,
+        message: 'This phone is not on the guest network right now. Reconnect to guest Wi-Fi and try again.'
+      };
+    }
+    // Fail closed unless this request's IP is the address the controller
+    // currently lists for that MAC. A guessed MAC must not mint a cookie.
+    if (!unifiAllowNatClientIp() && !clientIpMatches(clientAddress(req), result.ipAddress)) {
       return {
         ok: false,
         status: 403,
@@ -587,7 +602,7 @@ async function resolveVerifiedClientMac(req, bodyMac) {
     }
     return { ok: true, mac: null };
   }
-  return verifyControllerClient(mac);
+  return verifyControllerClient(mac, req);
 }
 
 async function unauthorizeStoredUnifiClient(guest) {
@@ -2196,7 +2211,7 @@ app.get(['/guest/s/:site', '/guest/s/:site/'], async (req, res) => {
   }
   const mac = normalizeMac(req.query.id);
   if (mac && unifiConnection()) {
-    const verified = await verifyControllerClient(mac);
+    const verified = await verifyControllerClient(mac, req);
     if (!verified.ok) {
       return res.redirect(302, `/?unifiError=${verified.status === 503 ? 'controller' : 'client'}`);
     }
@@ -2365,10 +2380,12 @@ function setupRequestAllowed(req) {
   const provided = typeof req.body?.setupToken === 'string' ? req.body.setupToken.trim() : '';
   const expected = readSetupToken(configDir);
   if (tokensMatch(provided, expected)) return true;
-  // Direct loopback with no forwarded client header is the operator on the box.
+  // Direct loopback with no proxy headers is the operator on the box.
+  // Any forwarded client or proto header means the request came through a proxy.
   const remote = req.socket && req.socket.remoteAddress;
-  const forwarded = req.get('X-Forwarded-For');
-  if (!forwarded && (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
+  const proxied = ['Forwarded', 'X-Forwarded-For', 'X-Real-IP', 'X-Forwarded-Proto', 'X-Forwarded-Host']
+    .some(name => req.get(name));
+  if (!proxied && (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
     return true;
   }
   return false;
@@ -2645,7 +2662,9 @@ app.post('/guest/resume', async (req, res) => {
     return res.status(404).send('That visit was not found. Use a device link code from the phone you registered on.');
   }
   const [token, guest] = found;
-  if (name && guest.name.trim().toLowerCase() !== name.toLowerCase()) {
+  // Cookie plus an empty body must not return another guest's session.
+  // Device-link codes use /guest/link, not this route.
+  if (!name || guest.name.trim().toLowerCase() !== name.toLowerCase()) {
     return res.status(404).send('That visit was not found. Use a device link code from the phone you registered on.');
   }
   res.json(await claimGuestVisit(req, token, guest));

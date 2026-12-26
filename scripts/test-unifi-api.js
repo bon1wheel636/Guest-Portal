@@ -1,6 +1,12 @@
+const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
+const https = require('https');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
 const assert = require('assert');
-const { authorizeUnifiGuest, unauthorizeUnifiGuest, describeUnifiGuest, normalizeMac, normalizeConsoleUrl, tlsRequestOptions } = require('../unifi-api');
+const { authorizeUnifiGuest, unauthorizeUnifiGuest, describeUnifiGuest, normalizeMac, normalizeConsoleUrl, tlsRequestOptions, httpsRequest } = require('../unifi-api');
 
 function listen(handler) {
   const server = http.createServer(handler);
@@ -151,7 +157,76 @@ async function main() {
 
   await new Promise(resolve => server.close(resolve));
   assert.strictEqual(original('https://gw.example'), 'https://gw.example');
+
+  await testPinnedTls();
   console.log('unifi api client ok');
+}
+
+async function testPinnedTls() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-unifi-tls-'));
+  const keyPath = path.join(tmp, 'key.pem');
+  const certPath = path.join(tmp, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-keyout', keyPath, '-out', certPath,
+    '-days', '1', '-nodes', '-subj', '/CN=127.0.0.1'
+  ], { stdio: 'ignore' });
+  const key = fs.readFileSync(keyPath);
+  const cert = fs.readFileSync(certPath);
+  const fingerprint = new crypto.X509Certificate(cert).fingerprint256;
+  const seen = [];
+  const server = https.createServer({ key, cert }, (req, res) => {
+    seen.push({ url: req.url, apiKey: req.headers['x-api-key'] || '' });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `https://127.0.0.1:${server.address().port}`;
+
+  const matched = await httpsRequest({
+    origin,
+    path: '/pin-match',
+    method: 'GET',
+    headers: { 'X-API-KEY': 'test-key-value', Accept: 'application/json' },
+    tlsInsecure: false,
+    tlsFingerprint: fingerprint
+  });
+  assert.strictEqual(matched.status, 200);
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].apiKey, 'test-key-value');
+
+  await assert.rejects(() => httpsRequest({
+    origin,
+    path: '/pin-mismatch',
+    method: 'GET',
+    headers: { 'X-API-KEY': 'test-key-value', Accept: 'application/json' },
+    tlsInsecure: false,
+    tlsFingerprint: 'ab'.repeat(32)
+  }), /fingerprint/);
+  assert.strictEqual(seen.length, 1, 'mismatch must not send the API key');
+
+  await assert.rejects(() => httpsRequest({
+    origin,
+    path: '/pin-insecure-mismatch',
+    method: 'GET',
+    headers: { 'X-API-KEY': 'test-key-value', Accept: 'application/json' },
+    tlsInsecure: true,
+    tlsFingerprint: 'cd'.repeat(32)
+  }), /fingerprint/);
+  assert.strictEqual(seen.length, 1, 'tlsInsecure must not ignore a configured pin');
+
+  const insecureMatch = await httpsRequest({
+    origin,
+    path: '/pin-insecure-match',
+    method: 'GET',
+    headers: { 'X-API-KEY': 'test-key-value', Accept: 'application/json' },
+    tlsInsecure: true,
+    tlsFingerprint: fingerprint
+  });
+  assert.strictEqual(insecureMatch.status, 200);
+  assert.strictEqual(seen.length, 2);
+
+  await new Promise(resolve => server.close(resolve));
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 main().catch(err => {

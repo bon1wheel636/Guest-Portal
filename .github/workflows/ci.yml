@@ -31,6 +31,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
       - name: Run shellcheck
         run: shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
+      - name: NAS quoting and control-character checks
+        run: bash scripts/test-nas-quoting.sh
 
   integration:
     runs-on: ubuntu-24.04

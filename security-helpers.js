@@ -62,29 +62,75 @@ function tightenSecretPermissions(dirPath) {
   }
 }
 
-function isLoopbackAddress(address) {
-  if (!address) return false;
-  const value = String(address).replace(/^::ffff:/, '');
-  return value === '127.0.0.1' || value === '::1' || value === 'localhost';
+function ipv4FromMapped(host) {
+  const value = String(host || '').toLowerCase();
+  const dotted = value.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted && net.isIP(dotted[1]) === 4) return dotted[1];
+  const hex = value.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hex) return '';
+  const hi = parseInt(hex[1], 16);
+  const lo = parseInt(hex[2], 16);
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
 }
 
-function isLinkLocalAddress(address) {
-  if (!address) return false;
-  const value = String(address).replace(/^::ffff:/, '').toLowerCase();
-  if (value.startsWith('169.254.')) return true;
-  return value.startsWith('fe80:');
+function ipv4Octets(address) {
+  if (net.isIP(address) !== 4) return null;
+  return address.split('.').map(part => Number(part));
+}
+
+function ipv4InCidr(address, base, bits) {
+  const ip = ipv4Octets(address);
+  const network = ipv4Octets(base);
+  if (!ip || !network) return false;
+  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  const ipNum = ((ip[0] << 24) >>> 0) + (ip[1] << 16) + (ip[2] << 8) + ip[3];
+  const baseNum = ((network[0] << 24) >>> 0) + (network[1] << 16) + (network[2] << 8) + network[3];
+  return (ipNum & mask) === (baseNum & mask);
+}
+
+function decimalIpv4(hostname) {
+  if (!/^\d+$/.test(hostname)) return '';
+  const value = Number(hostname);
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return '';
+  return `${(value >>> 24) & 255}.${(value >>> 16) & 255}.${(value >>> 8) & 255}.${value & 255}`;
+}
+
+function normalizeClientIp(address) {
+  if (!address) return '';
+  let value = String(address).trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const mapped = ipv4FromMapped(value);
+  if (mapped) return mapped;
+  if (value.startsWith('::ffff:')) value = value.slice(7);
+  return value;
 }
 
 function isBlockedCheckAddress(address) {
-  return isLoopbackAddress(address) || isLinkLocalAddress(address);
+  const value = normalizeClientIp(address);
+  if (!value) return false;
+  if (value === '::1' || value === '::' || value === 'localhost') return true;
+  if (net.isIP(value) === 4) {
+    return ipv4InCidr(value, '127.0.0.0', 8)
+      || ipv4InCidr(value, '0.0.0.0', 8)
+      || ipv4InCidr(value, '169.254.0.0', 16);
+  }
+  // fe80::/10 covers fe80:: through febf::.
+  return /^fe[89ab][0-9a-f]:/.test(value);
 }
 
 function hostnameLooksBlocked(hostname) {
   if (!hostname) return true;
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (net.isIP(host)) return isBlockedCheckAddress(host);
+  const decimal = decimalIpv4(host);
+  if (decimal) return isBlockedCheckAddress(decimal);
+  if (net.isIP(host) || host.includes(':')) return isBlockedCheckAddress(host);
   return false;
+}
+
+function clientIpMatches(requestIp, clientIp) {
+  const left = normalizeClientIp(requestIp);
+  const right = normalizeClientIp(clientIp);
+  return Boolean(left && right && left === right);
 }
 
 function listenHostFromConfig(config) {
@@ -256,8 +302,8 @@ module.exports = {
   writeSecretFile,
   ensureSecretDir,
   tightenSecretPermissions,
-  isLoopbackAddress,
-  isLinkLocalAddress,
+  normalizeClientIp,
+  clientIpMatches,
   isBlockedCheckAddress,
   hostnameLooksBlocked,
   listenHostFromConfig,

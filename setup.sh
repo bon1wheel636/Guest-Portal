@@ -36,6 +36,26 @@ msg_info() { echo -ne "${TAB}⏳${TAB}${YW}${1}...${CL}"; }
 msg_ok() { echo -e "\r${CM}${GN}${1}${CL}"; }
 msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 
+# NAS paths and share names are written to fstab and passed into shells.
+# Newlines and other control characters would split those records.
+nas_value_is_safe() {
+  local value="$1"
+  [[ -n "$value" ]] || return 1
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    return 1
+  fi
+  return 0
+}
+
+require_safe_nas_value() {
+  local label="$1"
+  local value="$2"
+  if ! nas_value_is_safe "$value"; then
+    msg_error "${label} contains a newline or other control character."
+    return 1
+  fi
+}
+
 DRY_RUN=false
 UPDATE_MODE=false
 UPDATE_CT_ID=""
@@ -457,15 +477,27 @@ systemctl enable guest-portal >/dev/null 2>&1
     read -r -p "  Existing mounted upload path (default: /mnt/nas/guest-photos): " update_mount
     update_mount=${update_mount:-/mnt/nas/guest-photos}
 
-    if pct exec "$target_ct" -- bash -c "[ -d '${update_mount}' ] && su -s /bin/sh -c 'test -w \"${update_mount}\"' '${var_app_user}'" 2>/dev/null; then
+    # The mount path is a positional argument so it is never interpolated into the remote shell.
+    # shellcheck disable=SC2016
+    if ! require_safe_nas_value "Upload path" "$update_mount"; then
+      msg_error "Upload path was not changed."
+    elif pct exec "$target_ct" -- bash -c '
+      mount_path="$1"
+      app_user="$2"
+      [ -d "$mount_path" ] && su -s /bin/sh -c '\''test -w "$1"'\'' "$app_user" unused "$mount_path"
+    ' _ "$update_mount" "$var_app_user" 2>/dev/null; then
       UPDATE_MOUNT_B64=$(printf '%s' "$update_mount" | base64 -w0)
       msg_info "Updating upload path"
-      pct exec "$target_ct" -- bash -c "
-        su -s /bin/sh -c 'mkdir -p \"${update_mount}/backgrounds\"' '${var_app_user}'
-        export MOUNT_B64=$UPDATE_MOUNT_B64
-        node -e 'var fs=require(\"fs\");var c=JSON.parse(fs.readFileSync(\"/etc/guest-portal/config.json\",\"utf8\"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,\"base64\").toString();fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2))'
-        chown -R '${var_app_user}:${var_app_group}' /etc/guest-portal
-      " >/dev/null 2>&1
+      pct exec "$target_ct" -- bash -c '
+        mount_path="$1"
+        app_user="$2"
+        app_group="$3"
+        mount_b64="$4"
+        su -s /bin/sh -c '\''mkdir -p "$1/backgrounds"'\'' "$app_user" unused "$mount_path"
+        export MOUNT_B64="$mount_b64"
+        node -e "var fs=require(\"fs\");var c=JSON.parse(fs.readFileSync(\"/etc/guest-portal/config.json\",\"utf8\"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,\"base64\").toString();fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2))"
+        chown -R "${app_user}:${app_group}" /etc/guest-portal
+      ' _ "$update_mount" "$var_app_user" "$var_app_group" "$UPDATE_MOUNT_B64" >/dev/null 2>&1
       msg_ok "Upload path updated"
     else
       msg_error "Path does not exist or is not writable by ${var_app_user}. Upload path was not changed."
@@ -777,7 +809,8 @@ if [[ -n "$ADMIN_HASH" ]]; then
 
   pct exec "$CT_ID" -- bash -c "
     export USER_B64=$ADMIN_USER_B64 HASH_B64=$ADMIN_HASH_B64
-    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var c=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,\"utf8\")):{};c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=720;if(!c.listenHost)c.listenHost=\"127.0.0.1\";if(!c.trustedProxy)c.trustedProxy=\"loopback\";if(c.unifiTlsInsecure===undefined)c.unifiTlsInsecure=false;fs.writeFileSync(path,JSON.stringify(c,null,2),{mode:0o600})'
+    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var c=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,\"utf8\")):{};c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=720;if(!c.listenHost)c.listenHost=\"127.0.0.1\";if(!c.trustedProxy)c.trustedProxy=\"loopback\";if(c.unifiTlsInsecure===undefined)c.unifiTlsInsecure=false;if(c.requireVerifiedUnifiClient===undefined)c.requireVerifiedUnifiClient=true;fs.writeFileSync(path,JSON.stringify(c,null,2),{mode:0o600})'
+    rm -f /etc/guest-portal/setup-token
   "
 else
   pct exec "$CT_ID" -- bash -c "
@@ -883,11 +916,16 @@ fi
 case "$storage_choice" in
   1)
     echo ""
-    read -r -p "  NFS server (e.g. 192.168.1.50): " nas_ip
+    read -r -p "  NFS server (e.g. 192.0.2.50): " nas_ip
     read -r -p "  NFS export path (e.g. /volume1/guest-photos): " nas_export
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
+    if ! require_safe_nas_value "NFS server" "$nas_ip" \
+      || ! require_safe_nas_value "NFS export path" "$nas_export" \
+      || ! require_safe_nas_value "Mount point" "$nas_mount"; then
+      echo -e "${INFO}${YW}NAS values were not written. Configure the upload path later in the Admin panel.${CL}"
+    else
     msg_info "Installing NFS client and mounting share"
     NAS_IP_B64=$(printf '%s' "$nas_ip" | base64 -w0)
     NAS_EXPORT_B64=$(printf '%s' "$nas_export" | base64 -w0)
@@ -905,7 +943,12 @@ case "$storage_choice" in
       echo \"\${nas_ip}:\${nas_export} \${nas_mount} nfs defaults,_netdev,nosuid,nodev,noexec 0 0\" >> /etc/fstab
     "
 
-    if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    if pct exec "$CT_ID" -- bash -c '
+      mount_path="$1"
+      app_user="$2"
+      mountpoint -q "$mount_path" && su -s /bin/sh -c '\''test -w "$1"'\'' "$app_user" unused "$mount_path"
+    ' _ "$nas_mount" "$var_app_user" 2>/dev/null; then
       msg_ok "NFS share mounted at ${nas_mount}"
 
       NAS_MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
@@ -920,10 +963,11 @@ case "$storage_choice" in
       msg_error "Mount failed or is not writable by ${var_app_user}. Check NAS export permissions."
       echo -e "${INFO}${YW}You can configure the upload path later in the Admin panel.${CL}"
     fi
+    fi
     ;;
   2)
     echo ""
-    read -r -p "  SMB server (e.g. 192.168.1.50): " nas_ip
+    read -r -p "  SMB server (e.g. 192.0.2.50): " nas_ip
     read -r -p "  SMB share name (e.g. guest-photos): " smb_share
     read -r -p "  SMB username: " smb_user
     read -r -sp "  SMB password: " smb_pass
@@ -931,6 +975,12 @@ case "$storage_choice" in
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
+    if ! require_safe_nas_value "SMB server" "$nas_ip" \
+      || ! require_safe_nas_value "SMB share name" "$smb_share" \
+      || ! require_safe_nas_value "SMB username" "$smb_user" \
+      || ! require_safe_nas_value "Mount point" "$nas_mount"; then
+      echo -e "${INFO}${YW}NAS values were not written. Configure the upload path later in the Admin panel.${CL}"
+    else
     msg_info "Installing CIFS client and mounting share"
     SMB_USER_B64=$(printf '%s' "$smb_user" | base64 -w0)
     SMB_PASS_B64=$(printf '%s' "$smb_pass" | base64 -w0)
@@ -956,7 +1006,12 @@ case "$storage_choice" in
       echo \"//\${nas_ip}/\${smb_share} \${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0\" >> /etc/fstab
     "
 
-    if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    if pct exec "$CT_ID" -- bash -c '
+      mount_path="$1"
+      app_user="$2"
+      mountpoint -q "$mount_path" && su -s /bin/sh -c '\''test -w "$1"'\'' "$app_user" unused "$mount_path"
+    ' _ "$nas_mount" "$var_app_user" 2>/dev/null; then
       msg_ok "SMB share mounted at ${nas_mount}"
 
       NAS_MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
@@ -971,20 +1026,33 @@ case "$storage_choice" in
       msg_error "Mount failed or is not writable by ${var_app_user}. Check NAS/SMB permissions."
       echo -e "${INFO}${YW}You can configure the upload path later in the Admin panel.${CL}"
     fi
+    fi
     ;;
   3)
     echo ""
     read -r -p "  Existing mounted upload path (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
-    if pct exec "$CT_ID" -- bash -c "[ -d '${nas_mount}' ] && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    if ! require_safe_nas_value "Upload path" "$nas_mount"; then
+      echo -e "${INFO}${YW}Create or bind-mount the NAS path first, then configure it in the Admin panel.${CL}"
+    elif pct exec "$CT_ID" -- bash -c '
+      mount_path="$1"
+      app_user="$2"
+      [ -d "$mount_path" ] && su -s /bin/sh -c '\''test -w "$1"'\'' "$app_user" unused "$mount_path"
+    ' _ "$nas_mount" "$var_app_user" 2>/dev/null; then
       NAS_MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
-      pct exec "$CT_ID" -- bash -c "
-        su -s /bin/sh -c 'mkdir -p \"${nas_mount}/backgrounds\"' '${var_app_user}'
-        export MOUNT_B64=$NAS_MOUNT_B64
-        node -e 'var fs=require(\"fs\");var c=JSON.parse(fs.readFileSync(\"/etc/guest-portal/config.json\",\"utf8\"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,\"base64\").toString();fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2))'
-        chown -R '${var_app_user}:${var_app_group}' /etc/guest-portal
-      "
+      # shellcheck disable=SC2016
+      pct exec "$CT_ID" -- bash -c '
+        mount_path="$1"
+        app_user="$2"
+        app_group="$3"
+        mount_b64="$4"
+        su -s /bin/sh -c '\''mkdir -p "$1/backgrounds"'\'' "$app_user" unused "$mount_path"
+        export MOUNT_B64="$mount_b64"
+        node -e "var fs=require(\"fs\");var c=JSON.parse(fs.readFileSync(\"/etc/guest-portal/config.json\",\"utf8\"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,\"base64\").toString();fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2))"
+        chown -R "${app_user}:${app_group}" /etc/guest-portal
+      ' _ "$nas_mount" "$var_app_user" "$var_app_group" "$NAS_MOUNT_B64"
       pct exec "$CT_ID" -- systemctl restart guest-portal
       msg_ok "Upload path set to existing mount ${nas_mount}"
     else

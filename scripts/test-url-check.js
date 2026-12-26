@@ -1,6 +1,6 @@
 const http = require('http');
 const assert = require('assert');
-const { checkUrlReachability, reachabilityFromStatus } = require('../url-check');
+const { checkUrlReachability, reachabilityFromStatus, assertUrlAllowed } = require('../url-check');
 
 function listen(handler) {
   const server = http.createServer(handler);
@@ -70,6 +70,26 @@ async function main() {
     rooms: [{ dashboardUrl: 'http://169.254.1.1/dash' }]
   });
   assert.strictEqual(linkLocal.reachable, false);
+
+  const bypasses = [
+    'http://127.0.0.2/dash',
+    'http://2130706434/dash',
+    'http://0.0.0.0/dash',
+    'http://[::]/dash',
+    'http://[::ffff:127.0.0.1]/dash',
+    'http://[::ffff:7f00:1]/dash',
+    'http://[::ffff:a9fe:a9fe]/dash',
+    'http://[fe90::1]/dash',
+    'http://[febf::1]/dash'
+  ];
+  for (const rawUrl of bypasses) {
+    const result = await assertUrlAllowed(rawUrl, new Set([new URL(rawUrl).origin]));
+    assert.strictEqual(result.ok, false, rawUrl);
+    assert.match(result.error, /Loopback and link-local/);
+  }
+
+  const documented = await assertUrlAllowed('http://192.0.2.10/dash', new Set(['http://192.0.2.10']));
+  assert.strictEqual(documented.ok, true);
 
   await new Promise(resolve => server.close(resolve));
   console.log('url check ok');

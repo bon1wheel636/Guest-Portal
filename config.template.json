@@ -7,5 +7,6 @@
   "listenHost": "127.0.0.1",
   "trustedProxy": "loopback",
   "unifiTlsInsecure": false,
-  "requireVerifiedUnifiClient": false
+  "requireVerifiedUnifiClient": true,
+  "unifiAllowNatClientIp": false
 }

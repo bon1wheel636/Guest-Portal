@@ -47,7 +47,11 @@
     <p>If this is the phone that joined the guest Wi-Fi, open that visit. Otherwise enter the device link code from the phone you registered with.</p>
     <p id="recoverStatus" class="guest-muted"></p>
     <p id="recoverError" class="guest-error" hidden></p>
-    <button type="button" id="recoverUsePhoneBtn">Open my visit on this phone</button>
+    <form id="recoverPhoneForm">
+      <label for="recoverGuestName">Your name</label>
+      <input type="text" id="recoverGuestName" autocomplete="name" />
+      <button type="submit" id="recoverUsePhoneBtn">Open my visit on this phone</button>
+    </form>
     <form id="recoverCodeForm">
       <label for="recoverSessionCode">Device link code</label>
       <input type="text" id="recoverSessionCode" placeholder="Enter Code" autocomplete="one-time-code" />
@@ -468,7 +472,18 @@
     if (!pendingContinueCode) {
       checkExistingSession().then(opened => {
         if (!opened && storedUnifiMac()) {
-          resumeVisitOnThisPhone();
+          const storedName = (() => {
+            try {
+              return JSON.parse(localStorage.getItem('guestData') || '{}').name || '';
+            } catch (e) {
+              return '';
+            }
+          })();
+          if (storedName) {
+            resumeVisitOnThisPhone(storedName);
+          } else {
+            showRecoverView();
+          }
         }
       });
     }
@@ -481,14 +496,15 @@
       window.location.href = 'welcome.html';
     }
 
-    async function resumeVisitOnThisPhone() {
+    async function resumeVisitOnThisPhone(explicitName) {
       const clientMac = storedUnifiMac();
-      if (!clientMac) return false;
+      const name = String(explicitName || document.getElementById('recoverGuestName')?.value || '').trim();
+      if (!clientMac || !name) return false;
       try {
         const res = await fetch('/guest/resume', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientMac })
+          body: JSON.stringify({ clientMac, name })
         });
         if (!res.ok) {
           if (res.status === 503) {
@@ -641,10 +657,11 @@
       document.getElementById('recoverView').hidden = false;
       document.getElementById('recoverError').hidden = true;
       const hasMac = Boolean(storedUnifiMac());
+      document.getElementById('recoverPhoneForm').hidden = !hasMac;
       document.getElementById('recoverUsePhoneBtn').hidden = !hasMac;
       document.getElementById('recoverStatus').textContent = hasMac
-        ? 'This phone joined guest Wi-Fi. Open that visit, or enter a device link code.'
-        : 'Enter the device link code from the phone you registered with. A name by itself cannot reopen a visit.';
+        ? 'This phone joined guest Wi-Fi. Enter the name used at registration, or enter a device link code.'
+        : 'Enter the device link code from the phone you registered with.';
     }
 
     document.getElementById('alreadyRegisteredLink')?.addEventListener('click', event => {
@@ -659,12 +676,13 @@
       document.getElementById('recoverView').hidden = true;
       document.getElementById('mainContainer').hidden = false;
     });
-    document.getElementById('recoverUsePhoneBtn')?.addEventListener('click', async () => {
+    document.getElementById('recoverPhoneForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
       const error = document.getElementById('recoverError');
       error.hidden = true;
       const opened = await resumeVisitOnThisPhone();
       if (!opened) {
-        error.textContent = 'No visit is linked to this phone. Enter a device link code, or register.';
+        error.textContent = 'Enter the name used at registration. If this phone has no visit, use a device link code or register.';
         error.hidden = false;
       }
     });

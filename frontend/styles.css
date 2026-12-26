@@ -25,6 +25,11 @@ form {
   flex-direction: column;
 }
 
+/* Author display rules otherwise override the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
 label {
   margin-top: 1rem;
   margin-bottom: 0.3rem;

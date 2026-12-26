@@ -3521,13 +3521,14 @@ const server = https.createServer({ key, cert }, (req, res) => {
         res.end(JSON.stringify({ data: [] }));
         return;
       }
+      const ipAddress = mac === 'aa:bb:cc:dd:ee:88' ? '192.0.2.50' : '127.0.0.1';
       res.end(JSON.stringify({
-        data: mac ? [{ id: 'client-1', macAddress: mac, access: { type: 'GUEST', authorized: false } }] : []
+        data: mac ? [{ id: 'client-1', macAddress: mac, ipAddress, access: { type: 'GUEST', authorized: false } }] : []
       }));
       return;
     }
     if (req.url.includes('/clients/')) {
-      res.end(JSON.stringify({ id: 'client-1', macAddress: '1c:71:25:63:e4:24', access: { authorized: false } }));
+      res.end(JSON.stringify({ id: 'client-1', macAddress: '1c:71:25:63:e4:24', ipAddress: '127.0.0.1', access: { authorized: false } }));
       return;
     }
     res.statusCode = 404;
@@ -3562,13 +3563,44 @@ NODE
     local resumed
     resumed=$(curl -s -b "$jar" -X POST "$BASE_URL/guest/resume" \
         -H "Content-Type: application/json" \
-        -d '{"clientMac":"1c:71:25:63:e4:24"}')
+        -d '{"clientMac":"1c:71:25:63:e4:24","name":"Verified UniFi Guest"}')
     local resumed_token
     resumed_token=$(echo "$resumed" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or "")')
     if [[ -n "$token" && "$resumed_token" == "$token" ]]; then
         pass "Resume succeeds when the controller currently lists the client"
     else
         fail "Resume succeeds when the controller currently lists the client" "same token" "$resumed"
+    fi
+
+    local empty_resume
+    empty_resume=$(curl -s -o /tmp/gp-resume-empty.txt -w "%{http_code}" -b "$jar" -X POST "$BASE_URL/guest/resume" \
+        -H "Content-Type: application/json" \
+        -d '{}')
+    local empty_body
+    empty_body=$(cat /tmp/gp-resume-empty.txt 2>/dev/null || true)
+    rm -f /tmp/gp-resume-empty.txt
+    if [[ "$empty_resume" == "404" && "$empty_body" != *"$token"* ]]; then
+        pass "Resume rejects an empty body even with a verified client cookie"
+    else
+        fail "Resume rejects an empty body even with a verified client cookie" "404 without session token" "http=$empty_resume body=$empty_body"
+    fi
+
+    local spoof_jar spoof_headers
+    spoof_jar="$tmp/spoof"
+    spoof_headers=$(curl -s -D - -o /dev/null -c "$spoof_jar" "$BASE_URL/guest/s/default/?id=aa:bb:cc:dd:ee:88")
+    if echo "$spoof_headers" | grep -qi 'set-cookie:.*unifiClient=' ; then
+        fail "Landing refuses a controller MAC whose IP does not match the requester" "no unifiClient cookie" "$spoof_headers"
+    else
+        pass "Landing refuses a controller MAC whose IP does not match the requester"
+    fi
+    local spoof_register
+    spoof_register=$(curl -s -o /dev/null -w "%{http_code}" -b "$spoof_jar" -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Spoofed UniFi Guest","room":"Room 1","stayDays":1,"clientMac":"aa:bb:cc:dd:ee:88"}')
+    if [[ "$spoof_register" == "403" ]]; then
+        pass "Register rejects a spoofed MAC whose controller IP does not match"
+    else
+        fail "Register rejects a spoofed MAC whose controller IP does not match" "403" "$spoof_register"
     fi
 
     local unseen_jar

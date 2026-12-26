@@ -131,10 +131,11 @@ bash setup.sh
 - `/admin.html` uses browser HTTP Basic Auth only (no duplicate login form)
 - Rate limiting on all routes (200 req/min)
 - Node listens on `127.0.0.1` by default. Set `listenHost` when the reverse proxy is on another host, and set `trustedProxy` to that proxy address
-- First-run admin setup requires the install token in `/etc/guest-portal/setup-token` unless the request is direct loopback on the box
+- First-run admin setup requires the install token in `/etc/guest-portal/setup-token` unless the request is direct loopback on the box with no `Forwarded`, `X-Forwarded-*`, or `X-Real-IP` header
 - Input validation prevents XSS and path traversal attacks
 - Guest uploads require an active guest token in the `X-Guest-Token` header before files are accepted
-- When UniFi is configured, registration and resume require a controller-verified guest client
+- When UniFi is configured, registration and resume require a controller-verified guest client whose listed IP matches the requester. Resume also requires the guest name. A device-link code still opens a visit on another phone
+- UniFi TLS pinning checks the certificate fingerprint before the API key is sent. A configured pin is used even when skip-verify is on
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
 - Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability
 - HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)

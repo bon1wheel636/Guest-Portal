@@ -1,5 +1,5 @@
+const crypto = require('crypto');
 const https = require('https');
-const tls = require('tls');
 
 let insecureTlsWarned = false;
 
@@ -18,23 +18,32 @@ function warnInsecureTls() {
   console.warn('WARNING: UniFi TLS certificate verification is disabled (unifiTlsInsecure=true). Use this only for a self-signed console on a trusted LAN.');
 }
 
+function fingerprintBytes(value) {
+  const compact = String(value || '').toLowerCase().replace(/[^0-9a-f]/g, '');
+  if (compact.length !== 64) return null;
+  return Buffer.from(compact, 'hex');
+}
+
+function fingerprintsMatch(actual, expected) {
+  const left = fingerprintBytes(actual);
+  const right = fingerprintBytes(expected);
+  if (!left || !right || left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
 function tlsRequestOptions({ tlsInsecure, tlsFingerprint }) {
+  const pinned = tlsFingerprint ? normalizeFingerprint(tlsFingerprint) : '';
+  // A configured pin is never ignored. Self-signed consoles cannot pass CA
+  // verification, so pinning connects without CA trust and checks the cert
+  // fingerprint before the API key is written.
+  if (pinned) {
+    return { rejectUnauthorized: false, pinned };
+  }
   if (tlsInsecure) {
     warnInsecureTls();
-    return { rejectUnauthorized: false };
+    return { rejectUnauthorized: false, pinned: '' };
   }
-  const options = { rejectUnauthorized: true };
-  const pinned = tlsFingerprint ? normalizeFingerprint(tlsFingerprint) : '';
-  if (pinned) {
-    options.checkServerIdentity = (hostname, cert) => {
-      const fingerprint = String(cert.fingerprint256 || '').toLowerCase().replace(/[^0-9a-f]/g, '');
-      if (fingerprint !== pinned) {
-        return new Error('UniFi certificate fingerprint does not match the pinned value');
-      }
-      return tls.checkServerIdentity(hostname, cert);
-    };
-  }
-  return options;
+  return { rejectUnauthorized: true, pinned: '' };
 }
 
 function normalizeMac(value) {
@@ -105,7 +114,14 @@ function listFromBody(body) {
 function httpsRequest({ origin, path, method, headers, body, tlsInsecure, tlsFingerprint }) {
   const target = new URL(origin + path);
   const tlsOptions = tlsRequestOptions({ tlsInsecure, tlsFingerprint });
+  const pinned = tlsOptions.pinned || '';
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = https.request({
       protocol: target.protocol,
       hostname: target.hostname,
@@ -113,15 +129,46 @@ function httpsRequest({ origin, path, method, headers, body, tlsInsecure, tlsFin
       path: `${target.pathname}${target.search}`,
       method,
       headers,
-      ...tlsOptions
+      rejectUnauthorized: tlsOptions.rejectUnauthorized,
+      // A fresh handshake keeps the pin check on this request, before its API key is written.
+      agent: false
     }, (res) => {
       let text = '';
       res.on('data', chunk => { text += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, text }));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve({ status: res.statusCode, text });
+      });
     });
-    req.on('error', reject);
-    if (body) req.write(body);
-    req.end();
+    req.on('error', fail);
+    const send = () => {
+      if (settled) return;
+      if (body) req.write(body);
+      req.end();
+    };
+    if (!pinned) {
+      send();
+      return;
+    }
+    req.on('socket', (socket) => {
+      const verifyPin = () => {
+        const cert = socket.getPeerCertificate();
+        if (!fingerprintsMatch(cert && cert.fingerprint256, pinned)) {
+          req.destroy();
+          fail(new Error('UniFi certificate fingerprint does not match the pinned value'));
+          return;
+        }
+        send();
+      };
+      // The socket event can fire while the handshake is still running and the
+      // peer certificate is empty. Check the pin only after secureConnect.
+      if (socket.encrypted && socket.getPeerCertificate() && socket.getPeerCertificate().fingerprint256) {
+        verifyPin();
+      } else {
+        socket.once('secureConnect', verifyPin);
+      }
+    });
   });
 }
 
@@ -279,7 +326,12 @@ function clientAccess(client) {
 async function describeUnifiGuest(options) {
   const found = await findUnifiClient(options);
   if (!found.client) return { state: 'not-seen', expiresAt: null, siteId: found.siteId };
-  return { ...clientAccess(found.client), siteId: found.siteId, clientId: found.client.id };
+  return {
+    ...clientAccess(found.client),
+    siteId: found.siteId,
+    clientId: found.client.id,
+    ipAddress: found.client.ipAddress || found.client.ip || ''
+  };
 }
 
 async function authorizeUnifiGuest(options) {
@@ -328,8 +380,10 @@ module.exports = {
   normalizeSiteId,
   normalizeApiKey,
   normalizeFingerprint,
+  fingerprintsMatch,
   minutesUntil,
   tlsRequestOptions,
+  httpsRequest,
   authorizeUnifiGuest,
   unauthorizeUnifiGuest,
   describeUnifiGuest,

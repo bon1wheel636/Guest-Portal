@@ -16,12 +16,14 @@ All notable changes to this project will be documented here.
 - One-time admin setup token in `/etc/guest-portal/setup-token` (mode 0600). First-run web setup requires that token when the request arrives through the reverse proxy. Direct loopback setup on the box still works. The token is deleted after the first successful setup.
 - Configurable `listenHost` (new installs default to `127.0.0.1`) and `trustedProxy` (default `loopback`).
 - UniFi TLS certificate verification, optional SHA-256 fingerprint pinning, and an explicit `unifiTlsInsecure` opt-out for self-signed consoles.
-- Signed `unifiClient` cookie after `/guest/s/<site>/` so registration and resume never trust a JSON MAC alone.
+- Signed `unifiClient` cookie after `/guest/s/<site>/` so registration and resume never trust a JSON MAC alone. The cookie is issued only when the requester IP matches the UniFi client `ipAddress`, unless `unifiAllowNatClientIp` is explicitly true.
 - Content Security Policy and related headers from Node for direct hits. Nginx remains the main source of HSTS and framing headers.
 - Node unit tests for security helpers, dashboard URL allowlisting, UniFi TLS defaults, and archiver zip output.
 
 ### Changed
-- Guest registration and resume require a controller-verified UniFi client when UniFi is configured. A client-supplied MAC is rejected unless it matches the signed landing cookie and the controller currently lists that client. If the controller cannot be reached, the portal fails closed with a guest-facing message.
+- Guest registration and resume require a controller-verified UniFi client when UniFi is configured. A client-supplied MAC is rejected unless it matches the signed landing cookie and the controller currently lists that client. If the controller cannot be reached, the portal fails closed with a guest-facing message. Resume requires the registered guest name. A device-link code remains the path for another phone.
+- New installs set `requireVerifiedUnifiClient` to true in `setup.sh` and `config.template.json`.
+- Dashboard URL checks refuse `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::`, `fe80::/10`, IPv4-mapped forms of those addresses, and decimal IPv4 hosts.
 - Overnight guest-type defaults no longer include Smart Home. An admin can turn it on per type.
 - New bcrypt hashes use cost 12. Existing hashes still verify.
 - `adminSessionTimeoutMinutes` now controls the admin session cookie lifetime (default 12 hours).
@@ -38,8 +40,8 @@ All notable changes to this project will be documented here.
 ### Upgrade notes
 - **Listen address.** New installs write `listenHost: "127.0.0.1"`. A reverse proxy on another host cannot reach that listener. Set `listenHost` to the portal LXC address (example `192.0.2.10`) and `trustedProxy` to the proxy address (example `192.0.2.8`), then restart `guest-portal`. Restrict TCP 3000 to that proxy. Existing configs that never stored `listenHost` keep listening on every interface so a remote proxy does not go dark on update. Set `listenHost` when you are ready to lock that down.
 - **Trust proxy.** Unique-local addresses are no longer trusted automatically. If the proxy is not on loopback, set `trustedProxy` to that proxy address or HTTPS detection and Secure cookies will not see `X-Forwarded-Proto`.
-- **UniFi client verification.** After UniFi is configured, guests must land through `/guest/s/<site>/` so the portal can verify the phone with the controller. Registration that only posts a MAC is rejected. Resume fails closed if the controller is unreachable.
-- **UniFi TLS.** New installs verify the console certificate. Existing installs that already have `unifiConsoleUrl` and no `unifiTlsInsecure` keep skip-verify so a self-signed console still works. The process logs a warning while skip-verify is on. Turn verification on in Admin Settings after you pin the certificate or install a trusted cert.
+- **UniFi client verification.** After UniFi is configured, guests must land through `/guest/s/<site>/` so the portal can verify the phone with the controller. Registration that only posts a MAC is rejected. The portal also requires the requester IP to match the controller `ipAddress`. Resume needs the guest name. If guests reach the portal through NAT and the controller lists a different address, set `unifiAllowNatClientIp` to true. Resume fails closed if the controller is unreachable.
+- **UniFi TLS.** New installs verify the console certificate. Existing installs that already have `unifiConsoleUrl` and no `unifiTlsInsecure` keep skip-verify so a self-signed console still works. The process logs a warning while skip-verify is on. A configured fingerprint is always checked, including when skip-verify is on. Turn verification on in Admin Settings after you pin the certificate or install a trusted cert.
 - **First-run setup.** Open `/admin.html` on the portal host, or paste the token from `/etc/guest-portal/setup-token`. The installer prints that path. Delete is automatic after setup succeeds.
 - **Overnight Smart Home.** Newly seeded overnight types start with Smart Home off. Existing saved guest types keep the permissions already stored.
 - **Uploads.** Guest pages send `X-Guest-Token`. Query-string `?token=` is rejected.
@@ -53,6 +55,12 @@ All notable changes to this project will be documented here.
 - Legacy unauthenticated `POST /session` is removed.
 - Cookie `Secure` and generated origins use `req.secure`, trusted proxy data, and the stored public portal URL.
 - Admin background uploads check magic bytes, matching guest uploads.
+- UniFi landing no longer issues a client cookie for a MAC whose controller IP does not match the requester.
+- Resume no longer returns a visit for an empty JSON body.
+- A configured UniFi certificate fingerprint is checked at TLS connect, including self-signed consoles and skip-verify.
+- Dashboard URL checks close the remaining loopback, unspecified, mapped, and `fe80::/10` bypasses.
+- `setup.sh` passes NAS mount paths as positional arguments and rejects control characters before writing fstab.
+- First-run loopback setup is refused when proxy headers are present. Installers delete a stale `setup-token` after writing `adminHash`.
 - Admin `escapeHtml` encodes `"` and `'`. Dashboard links are limited to `http` and `https`.
 - Installer password prompts require at least 8 characters.
 - NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
