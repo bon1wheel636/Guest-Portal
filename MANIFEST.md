@@ -13,6 +13,6 @@ Files the admin command installs or reads for version 1.5.0. Sizes are bytes. SH
 | `scripts/setup-prompts.sh` | 26803 | `ca596cdccba913f58769988762494eb3a015e37349b2518a10110c632e2084ac` |
 | `setup.sh` | 52161 | `6aac91cb957105a6fb97e97f500c8b2eafcc8e6b8259d1bc93fe96add523956e` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
-| `README.md` | 19803 | `96e3aa3e407ca2a517ebf498b98f7422bdf6e35e501ea8f556fb03bb2f4d4980` |
-| `CHANGELOG.md` | 40344 | `3179408d4f1f734c1c50973daa8196ce4f7962d6ad709f817c2cd414b9de9aa6` |
+| `README.md` | 19875 | `330229530fa03e7f216766fea6d13cd2889a1001248d2a9066dee3bdbe0e7a8e` |
+| `CHANGELOG.md` | 40412 | `0bf97531145337b11a26d2fb156ef3137728e77f2e002cc441e0e727c8afb749` |
 | `DEPLOY.md` | 18913 | `d779d6816d3c29d9d381d68ec9e5483a1d4bbe0432c68da306d6e3de7e4077f3` |

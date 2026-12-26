@@ -155,7 +155,7 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
 ## Tests and CI
 
-GitHub Actions runs on every pull request and on pushes to `main`. The workflow (`.github/workflows/ci.yml`) grants `contents: read` and does not use repository secrets. It has three jobs: **node** (`npm test` on Node.js 20), **shell** (shellcheck on the installer and test scripts), and **integration** (`test-suite.sh` against a server started in the job).
+GitHub Actions runs on every pull request and on pushes to `main`. The workflow (`.github/workflows/ci.yml`) grants `contents: read` and does not use repository secrets. It has three jobs: **node** (`npm test` on Node.js 20), **shell** (shellcheck on the installer and test scripts, plus `scripts/test-nas-quoting.sh` and `scripts/test-trusted-proxy.sh`), and **integration** (`test-suite.sh` against a server started in the job).
 
 ```bash
 npm test
