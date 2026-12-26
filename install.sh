@@ -22,6 +22,39 @@
 
 # Re-exec once with a minimal environment so BASH_ENV, imported functions,
 # and an inherited PATH cannot run ahead of the checks below.
+# bash -c "$(curl ...)" has no script file, so copy the -c text and re-exec that.
+if [[ -z "${GP_INSTALLER_CLEAN:-}" && -n "${BASH_EXECUTION_STRING:-}" ]]; then
+  _gp_copy="$(/usr/bin/mktemp /tmp/guest-portal-install.XXXXXX)"
+  printf '%s\n' "$BASH_EXECUTION_STRING" > "$_gp_copy"
+  /bin/chmod 700 "$_gp_copy"
+  _gp_env=(
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    HOME="${HOME:-/root}"
+    TERM="${TERM:-dumb}"
+    LANG="${LANG:-C.UTF-8}"
+    USER="${USER:-root}"
+    GP_INSTALLER_CLEAN=1
+    GP_INSTALL_COPY="$_gp_copy"
+  )
+  [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
+  [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
+  [[ -n "${GUEST_PORTAL_RAW_BASE+x}" ]] && _gp_env+=("GUEST_PORTAL_RAW_BASE=${GUEST_PORTAL_RAW_BASE}")
+  [[ -n "${GUEST_PORTAL_INSTALL_TEST+x}" ]] && _gp_env+=("GUEST_PORTAL_INSTALL_TEST=${GUEST_PORTAL_INSTALL_TEST}")
+  [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
+  [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
+  _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
+  for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+    if [[ -n "${!_gp_proxy+x}" ]]; then
+      _gp_proxy_val="${!_gp_proxy}"
+      if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
+        && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
+        _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
+      fi
+    fi
+  done
+  exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_copy" "$@"
+fi
+
 if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
   _gp_src="${BASH_SOURCE[0]:-}"
   if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
@@ -62,6 +95,10 @@ fi
 unset BASH_ENV ENV
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
+if [[ -n "${GP_INSTALL_COPY:-}" && -f "${GP_INSTALL_COPY}" ]]; then
+  /bin/rm -f -- "${GP_INSTALL_COPY}"
+  unset GP_INSTALL_COPY
+fi
 
 set -euo pipefail
 

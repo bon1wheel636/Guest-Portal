@@ -14,6 +14,6 @@ Files the admin command installs or reads for version 1.5.0. Sizes are bytes. SH
 | `scripts/lib/readout.sh` | 20602 | `b3b9c8dad8935e82269f3a23f3009bd16efe8b67e06acc4c25e49d8d960da541` |
 | `setup.sh` | 67638 | `f2c092cedc5a4600e73d33b6ea9d95a84853d91fde741073e31565ad8de082f7` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
-| `README.md` | 24731 | `c048ec46c452c838f867b68c15b679722eb4550b56365aa70d0dd26184bf46ba` |
-| `CHANGELOG.md` | 46761 | `30eae6017d4f1d74eba8023da364da3ff99d46d3c6612164e701b6d045fde2b0` |
-| `DEPLOY.md` | 21272 | `1261049d6c5a670dab0adaa095dc7ef65500fde135d428b46b35b75abdbe947b` |
+| `README.md` | 24934 | `65e982008376ef0fd240dbdf2bbc6c914aca97b52ba14bbda54399e920d83b60` |
+| `CHANGELOG.md` | 46932 | `4bce7dfcb7945ee745805b518a5a66129ed6580bed054163d9e1f24864d54c1b` |
+| `DEPLOY.md` | 21446 | `df9d32a6d59012612a2eb4733a47c77a6bde7b948d0976bad947117d3100a1fc` |

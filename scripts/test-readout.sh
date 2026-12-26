@@ -830,6 +830,39 @@ for note_text in \
   fi
 done
 
+# bash -c has no script file, so install.sh must re-exec a temp copy under env -i.
+# A readonly BASH_ENV function must not survive into the checksum check.
+cserve="$(mktemp -d)"
+mkdir -p "${cserve}/scripts/lib"
+cp "$setup" "${cserve}/setup.sh"
+cp "$readout" "${cserve}/scripts/lib/readout.sh"
+python3 - "$cserve" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for rel in ("setup.sh", "scripts/lib/readout.sh"):
+    data = (root / rel).read_bytes()
+    rows.append(f"| `{rel}` | {len(data)} | `{hashlib.sha256(data).hexdigest()}` |")
+(root / "MANIFEST.md").write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
+)
+PY
+printf '\n# tampered\n' >> "${cserve}/scripts/lib/readout.sh"
+cbash_env="$(mktemp)"
+cat > "$cbash_env" <<'EOF'
+verify_download() { printf 'PLANTED_VERIFY\n'; return 0; }
+readonly -f verify_download
+EOF
+cbash_rc=0
+# shellcheck disable=SC2016
+cbash_out="$(BASH_ENV="$cbash_env" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash -c "$(cat "$install")" --plain 2>&1)" || cbash_rc=$?
+if [[ "$cbash_rc" -eq 0 || "$cbash_out" == *"PLANTED_VERIFY"* || "$cbash_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL bash -c install.sh did not re-exec past BASH_ENV: ${cbash_out}"
+  fail=1
+fi
+rm -f "$cbash_env"
+rm -rf "$cserve"
+
 if [[ "$fail" -ne 0 ]]; then
   note "readout tests failed"
   exit 1

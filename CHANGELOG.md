@@ -78,6 +78,7 @@ All notable changes to this project will be documented here.
 - NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
 - SMB credential files are created with `install -m 600`.
 - `guest-portal.service` sets `UMask=0077`.
+- `install.sh` re-execs a temp copy under `env -i` when it is started with `bash -c`, so `BASH_ENV` cannot skip the clean environment. Validated proxy variables are kept.
 
 ## [1.4.3] - 2026-12-26
 

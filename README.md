@@ -57,7 +57,7 @@ Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_EN
 curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
 ```
 
-The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it:
+The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it. `install.sh` then copies that command to a temp file and re-execs it with `env -i`, keeping the validated proxy variables. The download-then-`env -i bash` form in DEPLOY.md is still the preferred start:
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
