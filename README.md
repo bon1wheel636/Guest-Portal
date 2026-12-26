@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.2-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -138,15 +138,23 @@ bash setup.sh
 
 ---
 
-## 🧪 Testing
+## Tests and CI
 
-Run the comprehensive test suite to validate all endpoints:
+GitHub Actions runs on every pull request and on pushes to `main`. The workflow (`.github/workflows/ci.yml`) grants `contents: read` and does not use repository secrets. It has three jobs: **node** (`npm test` on Node.js 20), **shell** (shellcheck on the installer and test scripts), and **integration** (`test-suite.sh` against a server started in the job).
+
+```bash
+npm test
+```
+
+`npm test` runs the Node scripts in `scripts/test-*.js`.
+
+The HTTP suite needs a running server. Locally, with the server already running:
 
 ```bash
 ADMIN_USER=admin ADMIN_PASS='<password>' bash test-suite.sh
 ```
 
-This tests registration, token-authenticated uploads, admin authentication, session management, admin features, and more. Without `ADMIN_PASS`, admin mutation tests are skipped and unauthenticated admin rejection is still tested.
+This covers registration, token-authenticated uploads, admin authentication, session management, and admin features. Without `ADMIN_PASS`, admin mutation tests are skipped and unauthenticated admin rejection is still tested.
 
 The admin command and login message are covered without a running server:
 
