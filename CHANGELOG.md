@@ -79,7 +79,8 @@ All notable changes to this project will be documented here.
 - SMB credential files are created with `install -m 600`.
 - `guest-portal.service` sets `UMask=0077`.
 - `install.sh` re-execs under `env -i` when the environment is not the allowlist, including when `BASH_ENV` is set. The child decides from that environment alone. It ignores `GP_INSTALLER_CLEAN`, `GP_INSTALL_DIR`, and `GP_INSTALL_COPY`, and it does not delete a caller-supplied path.
-- When `install.sh` is started with `bash -c`, the parent copies the command into a temp directory, waits for the child, and removes that directory on exit, failure, or interrupt. The child inherits stdin, or `/dev/tty` when the script itself was read from a pipe.
+- When `install.sh` is started with `bash -c`, the parent copies the command into a temp directory, runs the child in the foreground, and removes that directory on exit, failure, or interrupt. The child inherits stdin, stdout, and stderr.
+- `install.sh` is parsed completely before `main` runs, so `curl | bash` cannot execute later terminal input as shell commands. Interactive prompts read `/dev/tty` only after that device opens, and they fall back to the non-interactive path when it does not.
 - The proxy prompt stops when stdin closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
 
 ## [1.4.3] - 2026-12-26

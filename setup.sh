@@ -77,6 +77,46 @@ PROXY="${TAB}🔒${TAB}"
 
 msg_error() { printf '\r%b' "${CROSS}${RD}"; printf '%s' "${1}"; printf '%b\n' "${CL}" >&2; }
 
+# Open /dev/tty only in a subshell, so a failed open cannot replace this
+# script's stdin. Prompts read the terminal only after that open succeeds.
+gp_tty_can_open() {
+  ( exec 3</dev/tty ) 2>/dev/null
+}
+
+# Read one interactive answer into the named variable.
+# A terminal stdin is read directly. Otherwise a piped answer is read from
+# stdin when one is present. Leftover script bytes are not used: if stdin is
+# at EOF, the prompt reads /dev/tty when that device opens, and otherwise
+# warns and returns 1 so the caller can take the non-interactive path.
+gp_read_reply() {
+  local __gp_var="$1"
+  local __gp_silent="${2:-0}"
+  local __gp_prompt="${3:-}"
+  local __gp_line=""
+
+  if [[ -t 0 ]]; then
+    if [[ "$__gp_silent" == 1 ]]; then
+      IFS= read -r -s -p "$__gp_prompt" __gp_line || __gp_line=""
+    else
+      IFS= read -r -p "$__gp_prompt" __gp_line || __gp_line=""
+    fi
+  elif IFS= read -r __gp_line; then
+    # A piped answer. An exhausted pipe or /dev/null returns immediately.
+    :
+  elif gp_tty_can_open; then
+    if [[ "$__gp_silent" == 1 ]]; then
+      IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty || __gp_line=""
+    else
+      IFS= read -r -p "$__gp_prompt" __gp_line </dev/tty || __gp_line=""
+    fi
+  else
+    echo "No terminal is available for prompts. Continuing with the non-interactive path." >&2
+    printf -v "$__gp_var" '%s' ""
+    return 1
+  fi
+  printf -v "$__gp_var" '%s' "$__gp_line"
+}
+
 # NAS paths and share names are written to fstab and passed into shells.
 # Newlines and other control characters would split those records.
 nas_value_is_safe() {
@@ -697,7 +737,8 @@ prompt_yes_no() {
   local prompt="$1"
   local default="${2:-n}"
   local answer
-  read -r -p "${prompt} [y/n] (default: ${default}): " answer
+  answer=""
+  gp_read_reply answer 0 "${prompt} [y/n] (default: ${default}): " || true
   answer=${answer:-$default}
   [[ "${answer,,}" == "y" ]]
 }
@@ -718,7 +759,8 @@ select_existing_ct() {
     return
   fi
 
-  read -r -p "  Existing container ID to update: " UPDATE_CT_ID
+  UPDATE_CT_ID=""
+  gp_read_reply UPDATE_CT_ID 0 "  Existing container ID to update: " || true
   echo "$UPDATE_CT_ID"
 }
 
@@ -829,7 +871,8 @@ systemctl enable guest-portal >/dev/null 2>&1
   fi
 
   if prompt_yes_no "  Change upload path to an existing mounted directory?" "n"; then
-    read -r -p "  Existing mounted upload path (default: /mnt/nas/guest-photos): " update_mount
+    update_mount=""
+    gp_read_reply update_mount 0 "  Existing mounted upload path (default: /mnt/nas/guest-photos): " || true
     update_mount=${update_mount:-/mnt/nas/guest-photos}
 
     # The mount path is a positional argument so it is never interpolated into the remote shell.
@@ -888,7 +931,8 @@ echo ""
 echo -e "${TAB}  1)  Use Default Settings"
 echo -e "${TAB}  2)  Advanced Settings (customize everything)"
 echo ""
-read -r -p "  Select [1/2] (default: 1): " SETTINGS_CHOICE
+SETTINGS_CHOICE=""
+gp_read_reply SETTINGS_CHOICE 0 "  Select [1/2] (default: 1): " || true
 SETTINGS_CHOICE=${SETTINGS_CHOICE:-1}
 
 CT_ID="$NEXT_ID"
@@ -908,7 +952,8 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
   echo ""
 
   # CT ID
-  read -r -p "  Container ID (default: ${NEXT_ID}): " input
+  input=""
+  gp_read_reply input 0 "  Container ID (default: ${NEXT_ID}): " || true
   CT_ID=${input:-$NEXT_ID}
 
   # Validate CT ID is not in use
@@ -916,23 +961,28 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
     printf '%b' "${TAB}${RD}CT ID "
     printf '%s' "${CT_ID}"
     printf '%b\n' " is already in use.${CL}"
-    read -r -p "  Container ID: " CT_ID
+    CT_ID=""
+    gp_read_reply CT_ID 0 "  Container ID: " || true
   done
 
   # Hostname
-  read -r -p "  Hostname (default: ${var_hostname}): " input
+  input=""
+  gp_read_reply input 0 "  Hostname (default: ${var_hostname}): " || true
   CT_HOSTNAME=${input:-$var_hostname}
 
   # Disk Size
-  read -r -p "  Disk Size in GB (default: ${var_disk}): " input
+  input=""
+  gp_read_reply input 0 "  Disk Size in GB (default: ${var_disk}): " || true
   CT_DISK=${input:-$var_disk}
 
   # CPU Cores
-  read -r -p "  CPU Cores (default: ${var_cpu}): " input
+  input=""
+  gp_read_reply input 0 "  CPU Cores (default: ${var_cpu}): " || true
   CT_CPU=${input:-$var_cpu}
 
   # RAM
-  read -r -p "  RAM in MiB (default: ${var_ram}): " input
+  input=""
+  gp_read_reply input 0 "  RAM in MiB (default: ${var_ram}): " || true
   CT_RAM=${input:-$var_ram}
 
   # Network Bridge
@@ -940,7 +990,8 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
   echo -e "${TAB}Available bridges:"
   brctl show 2>/dev/null | awk 'NR>1 && $1 != "" {print "    " $1}' || echo "    vmbr0"
   echo ""
-  read -r -p "  Network Bridge (default: ${var_bridge}): " input
+  input=""
+  gp_read_reply input 0 "  Network Bridge (default: ${var_bridge}): " || true
   CT_BRIDGE=${input:-$var_bridge}
 
   # Network: DHCP vs Static
@@ -949,13 +1000,17 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
   echo -e "${TAB}  1)  DHCP"
   echo -e "${TAB}  2)  Static IP"
   echo ""
-  read -r -p "  Select [1/2] (default: 1): " net_choice
+  net_choice=""
+  gp_read_reply net_choice 0 "  Select [1/2] (default: 1): " || true
   net_choice=${net_choice:-1}
 
   if [[ "$net_choice" == "2" ]]; then
-    read -r -p "  Static IP (CIDR, e.g. 192.168.1.100/24): " CT_STATIC_IP
-    read -r -p "  Gateway (e.g. 192.168.1.1): " CT_GATEWAY
-    read -r -p "  DNS Server (default: 1.1.1.1): " CT_DNS
+    CT_STATIC_IP=""
+    gp_read_reply CT_STATIC_IP 0 "  Static IP (CIDR, e.g. 192.168.1.100/24): " || true
+    CT_GATEWAY=""
+    gp_read_reply CT_GATEWAY 0 "  Gateway (e.g. 192.168.1.1): " || true
+    CT_DNS=""
+    gp_read_reply CT_DNS 0 "  DNS Server (default: 1.1.1.1): " || true
     CT_DNS=${CT_DNS:-"1.1.1.1"}
     CT_NET_STRING="name=eth0,bridge=${CT_BRIDGE},ip=${CT_STATIC_IP},gw=${CT_GATEWAY}"
     CT_IP_DISPLAY="${CT_STATIC_IP}"
@@ -970,7 +1025,8 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
   echo -e "${TAB}  1)  Unprivileged (recommended)"
   echo -e "${TAB}  2)  Privileged (only if container-managed NFS/SMB mounting requires it)"
   echo ""
-  read -r -p "  Select [1/2] (default: 1): " privilege_choice
+  privilege_choice=""
+  gp_read_reply privilege_choice 0 "  Select [1/2] (default: 1): " || true
   privilege_choice=${privilege_choice:-1}
   if [[ "$privilege_choice" == "2" ]]; then
     CT_UNPRIVILEGED=0
@@ -991,7 +1047,8 @@ else
   gp_print_build_readout "Default"
 fi
 echo ""
-read -r -p "  Continue with these settings? [y/n] (default: y): " confirm
+confirm=""
+gp_read_reply confirm 0 "  Continue with these settings? [y/n] (default: y): " || true
 confirm=${confirm:-y}
 if [[ "${confirm,,}" != "y" ]]; then
   echo "Setup cancelled."
@@ -1094,14 +1151,17 @@ echo -e "${INFO}${YW}Configure rooms with Home Assistant dashboard URLs.${CL}"
 echo -e "${TAB}  You can also add/remove rooms later from the Admin panel."
 echo ""
 
-read -r -p "  Number of guest rooms to configure now (default: 2): " ROOM_COUNT
+ROOM_COUNT=""
+gp_read_reply ROOM_COUNT 0 "  Number of guest rooms to configure now (default: 2): " || true
 ROOM_COUNT=${ROOM_COUNT:-2}
 
 declare -a ROOMS
 for (( i=1; i<=ROOM_COUNT; i++ )); do
   echo ""
-  read -r -p "  Room ${i} name: " ROOM_NAME
-  read -r -p "  Room ${i} dashboard URL: " ROOM_URL
+  ROOM_NAME=""
+  gp_read_reply ROOM_NAME 0 "  Room ${i} name: " || true
+  ROOM_URL=""
+  gp_read_reply ROOM_URL 0 "  Room ${i} dashboard URL: " || true
   ROOM_JSON=$(ROOM_NAME="$ROOM_NAME" ROOM_URL="$ROOM_URL" node -e "console.log(JSON.stringify({name:process.env.ROOM_NAME,dashboardUrl:process.env.ROOM_URL}))")
   ROOMS+=("$ROOM_JSON")
 done
@@ -1117,7 +1177,8 @@ echo ""
 echo -e "${TAB}  1)  Set credentials now"
 echo -e "${TAB}  2)  Skip — configure via web UI later"
 echo ""
-read -r -p "  Select [1/2] (default: 1): " admin_choice
+admin_choice=""
+gp_read_reply admin_choice 0 "  Select [1/2] (default: 1): " || true
 admin_choice=${admin_choice:-1}
 
 ADMIN_USER=""
@@ -1125,7 +1186,8 @@ ADMIN_HASH=""
 ADMIN_PASS=""
 
 if [[ "$admin_choice" == "1" ]]; then
-  read -r -p "  Admin username (default: admin): " ADMIN_USER
+  ADMIN_USER=""
+  gp_read_reply ADMIN_USER 0 "  Admin username (default: admin): " || true
   ADMIN_USER=${ADMIN_USER:-admin}
   ADMIN_USER="${ADMIN_USER// /}"
 
@@ -1136,13 +1198,15 @@ if [[ "$admin_choice" == "1" ]]; then
 
   while true; do
     gp_xtrace_off
-    read -r -sp "  Admin password: " ADMIN_PASS
+    ADMIN_PASS=""
+    gp_read_reply ADMIN_PASS 1 "  Admin password: " || true
     echo
     if [[ ${#ADMIN_PASS} -lt 12 ]]; then
       echo -e "${TAB}${RD}Password must be at least 12 characters. Try again.${CL}"
       continue
     fi
-    read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
+    ADMIN_PASS_CONFIRM=""
+    gp_read_reply ADMIN_PASS_CONFIRM 1 "  Confirm password: " || true
     echo
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
       unset ADMIN_PASS_CONFIRM
@@ -1286,7 +1350,8 @@ echo -e "${TAB}  2)  Mount an SMB/CIFS share"
 echo -e "${TAB}  3)  Use an existing mounted directory"
 echo -e "${TAB}  4)  Skip — use local storage (configure later in Admin panel)"
 echo ""
-read -r -p "  Select [1/2/3/4] (default: 4): " storage_choice
+storage_choice=""
+gp_read_reply storage_choice 0 "  Select [1/2/3/4] (default: 4): " || true
 storage_choice=${storage_choice:-4}
 
 if [[ "$CT_UNPRIVILEGED" == "1" && ( "$storage_choice" == "1" || "$storage_choice" == "2" ) ]]; then
@@ -1294,7 +1359,8 @@ if [[ "$CT_UNPRIVILEGED" == "1" && ( "$storage_choice" == "1" || "$storage_choic
   echo -e "${INFO}${YW}Container-managed NFS/SMB mounts often require privileged containers or extra Proxmox features.${CL}"
   echo -e "${TAB}  Recommended: mount the NAS share on the Proxmox host, bind-mount it into this LXC,"
   echo -e "${TAB}  then rerun setup or configure option 3 with that in-container path."
-  read -r -p "  Continue with container-managed mounting anyway? [y/n] (default: n): " mount_confirm
+  mount_confirm=""
+  gp_read_reply mount_confirm 0 "  Continue with container-managed mounting anyway? [y/n] (default: n): " || true
   mount_confirm=${mount_confirm:-n}
   if [[ "${mount_confirm,,}" != "y" ]]; then
     storage_choice=4
@@ -1304,9 +1370,12 @@ fi
 case "$storage_choice" in
   1)
     echo ""
-    read -r -p "  NFS server (e.g. 192.0.2.50): " nas_ip
-    read -r -p "  NFS export path (e.g. /volume1/guest-photos): " nas_export
-    read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
+    nas_ip=""
+    gp_read_reply nas_ip 0 "  NFS server (e.g. 192.0.2.50): " || true
+    nas_export=""
+    gp_read_reply nas_export 0 "  NFS export path (e.g. /volume1/guest-photos): " || true
+    nas_mount=""
+    gp_read_reply nas_mount 0 "  Mount point (default: /mnt/nas/guest-photos): " || true
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     if ! require_safe_nas_value "NFS server" "$nas_ip" \
@@ -1355,14 +1424,19 @@ case "$storage_choice" in
     ;;
   2)
     echo ""
-    read -r -p "  SMB server (e.g. 192.0.2.50): " nas_ip
-    read -r -p "  SMB share name (e.g. guest-photos): " smb_share
-    read -r -p "  SMB username: " smb_user
+    nas_ip=""
+    gp_read_reply nas_ip 0 "  SMB server (e.g. 192.0.2.50): " || true
+    smb_share=""
+    gp_read_reply smb_share 0 "  SMB share name (e.g. guest-photos): " || true
+    smb_user=""
+    gp_read_reply smb_user 0 "  SMB username: " || true
     gp_xtrace_off
-    read -r -sp "  SMB password: " smb_pass
+    smb_pass=""
+    gp_read_reply smb_pass 1 "  SMB password: " || true
     echo
     readout_setting "" "SMB password" "$(readout_mask_secret "${smb_pass:-}")"
-    read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
+    nas_mount=""
+    gp_read_reply nas_mount 0 "  Mount point (default: /mnt/nas/guest-photos): " || true
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     if ! require_safe_nas_value "SMB server" "$nas_ip" \
@@ -1439,7 +1513,8 @@ case "$storage_choice" in
     ;;
   3)
     echo ""
-    read -r -p "  Existing mounted upload path (default: /mnt/nas/guest-photos): " nas_mount
+    nas_mount=""
+    gp_read_reply nas_mount 0 "  Existing mounted upload path (default: /mnt/nas/guest-photos): " || true
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     # shellcheck disable=SC2016
@@ -1592,7 +1667,8 @@ NODEJS_IP=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}')
 if [[ -z "$NODEJS_IP" ]]; then
   echo ""
   echo -e "${INFO}${YW}Could not auto-detect container IP.${CL}"
-  read -r -p "  Enter the container IP address: " NODEJS_IP
+  NODEJS_IP=""
+  gp_read_reply NODEJS_IP 0 "  Enter the container IP address: " || true
 fi
 
 header_info
@@ -1611,7 +1687,8 @@ echo ""
 echo -e "${TAB}  3)  Skip / Manual"
 echo -e "${TAB}      ${DGN}Configure your own reverse proxy later${CL}"
 echo ""
-read -r -p "  Select [1/2/3] (default: 1): " proxy_choice
+proxy_choice=""
+gp_read_reply proxy_choice 0 "  Select [1/2/3] (default: 1): " || true
 proxy_choice=${proxy_choice:-1}
 
 case "$proxy_choice" in
@@ -1654,14 +1731,17 @@ case "$proxy_choice" in
     echo ""
     echo -e "${TAB}${BOLD}NGINX Container Settings${CL}"
     echo ""
-    read -r -p "  NGINX hostname (default: guest-portal-nginx): " nginx_hostname
+    nginx_hostname=""
+    gp_read_reply nginx_hostname 0 "  NGINX hostname (default: guest-portal-nginx): " || true
     nginx_hostname=${nginx_hostname:-"guest-portal-nginx"}
 
     NEXT_NGINX_ID=$((CT_ID + 1))
-    read -r -p "  NGINX container ID (default: ${NEXT_NGINX_ID}): " nginx_id
+    nginx_id=""
+    gp_read_reply nginx_id 0 "  NGINX container ID (default: ${NEXT_NGINX_ID}): " || true
     nginx_id=${nginx_id:-$NEXT_NGINX_ID}
 
-    read -r -p "  Network bridge (default: ${CT_BRIDGE}): " nginx_bridge
+    nginx_bridge=""
+    gp_read_reply nginx_bridge 0 "  Network bridge (default: ${CT_BRIDGE}): " || true
     nginx_bridge=${nginx_bridge:-$CT_BRIDGE}
 
     echo ""
@@ -1669,13 +1749,17 @@ case "$proxy_choice" in
     echo -e "${TAB}    1)  DHCP"
     echo -e "${TAB}    2)  Static IP"
     echo ""
-    read -r -p "  Select [1/2] (default: 2): " nginx_net_choice
+    nginx_net_choice=""
+    gp_read_reply nginx_net_choice 0 "  Select [1/2] (default: 2): " || true
     nginx_net_choice=${nginx_net_choice:-2}
 
     if [[ "$nginx_net_choice" == "2" ]]; then
-      read -r -p "  Static IP (CIDR, e.g. 192.168.1.101/24): " nginx_ip
-      read -r -p "  Gateway (e.g. 192.168.1.1): " nginx_gw
-      read -r -p "  DNS Server (default: 1.1.1.1): " nginx_dns
+      nginx_ip=""
+      gp_read_reply nginx_ip 0 "  Static IP (CIDR, e.g. 192.168.1.101/24): " || true
+      nginx_gw=""
+      gp_read_reply nginx_gw 0 "  Gateway (e.g. 192.168.1.1): " || true
+      nginx_dns=""
+      gp_read_reply nginx_dns 0 "  DNS Server (default: 1.1.1.1): " || true
       nginx_dns=${nginx_dns:-"1.1.1.1"}
       nginx_net="name=eth0,bridge=${nginx_bridge},ip=${nginx_ip},gw=${nginx_gw}"
     else

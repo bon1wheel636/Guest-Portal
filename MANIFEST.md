@@ -12,8 +12,8 @@ Files the admin command installs or reads for version 1.5.0. Sizes are bytes. SH
 | `scripts/setup-container.sh` | 21884 | `c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa` |
 | `scripts/setup-prompts.sh` | 26803 | `ca596cdccba913f58769988762494eb3a015e37349b2518a10110c632e2084ac` |
 | `scripts/lib/readout.sh` | 20602 | `b3b9c8dad8935e82269f3a23f3009bd16efe8b67e06acc4c25e49d8d960da541` |
-| `setup.sh` | 68074 | `7277935b888f2ef45381fbd3c4883913d4d92e3b88b2868417619e88fd506ca2` |
+| `setup.sh` | 70794 | `a39ad00dc144d67c5596bb9942588ecf6b3e7a91985b8a18f9595b82125ae238` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
 | `README.md` | 24934 | `65e982008376ef0fd240dbdf2bbc6c914aca97b52ba14bbda54399e920d83b60` |
-| `CHANGELOG.md` | 47699 | `ec28b26cd87f391f72cd941c00641226bebdb13abb7c5fe959ed328c47124dbb` |
+| `CHANGELOG.md` | 47932 | `b9c5c9cb115f92dfd904f35d2274b11f1ae6d25f54935edfad10be2c37dd3c43` |
 | `DEPLOY.md` | 21446 | `df9d32a6d59012612a2eb4733a47c77a6bde7b948d0976bad947117d3100a1fc` |

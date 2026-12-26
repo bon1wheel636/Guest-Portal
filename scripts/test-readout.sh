@@ -669,7 +669,7 @@ assert_contains "$typed_printf" 'guest\033portal' "printf prints the typed hostn
 
 # shellcheck disable=SC2016
 compare_line="$(grep -n 'ADMIN_PASS" == "$ADMIN_PASS_CONFIRM"' "$setup" | head -n 1 | cut -d: -f1 || true)"
-admin_off_line="$(grep -n 'read -r -sp "  Admin password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
+admin_off_line="$(grep -n 'gp_read_reply ADMIN_PASS 1 "  Admin password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
 restore_before_compare="$(awk -v start="$admin_off_line" -v stop="$compare_line" 'NR>start && NR<stop && /gp_xtrace_restore/ {print NR; exit}' "$setup")"
 success_unset="$(grep -n '^  unset ADMIN_PASS$' "$setup" | head -n 1 | cut -d: -f1 || true)"
 restore_before_unset="$(awk -v start="$compare_line" -v stop="$success_unset" 'NR>start && NR<stop && /gp_xtrace_restore/ && prev !~ /unset ADMIN_PASS ADMIN_PASS_CONFIRM/ {print NR; exit} {prev=$0}' "$setup")"
@@ -677,7 +677,7 @@ if [[ -z "$compare_line" || -z "$admin_off_line" || -n "$restore_before_compare"
   note "FAIL admin password compare is not covered by xtrace off"
   fail=1
 fi
-smb_read_line="$(grep -n 'read -r -sp "  SMB password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
+smb_read_line="$(grep -n 'gp_read_reply smb_pass 1 "  SMB password: "' "$setup" | head -n 1 | cut -d: -f1 || true)"
 smb_unset_line="$(grep -n 'unset smb_pass' "$setup" | head -n 1 | cut -d: -f1 || true)"
 smb_restore_early="$(awk -v start="$smb_read_line" -v stop="$smb_unset_line" 'NR>start && NR<stop && /gp_xtrace_restore/ {print NR; exit}' "$setup")"
 if [[ -z "$smb_read_line" || -z "$smb_unset_line" || -n "$smb_restore_early" || "$smb_unset_line" -lt "$smb_read_line" ]]; then
@@ -987,6 +987,8 @@ for rel in ("setup.sh", "scripts/lib/readout.sh"):
     "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
 )
 PY
+# A terminal delivers SIGINT to the foreground process group.
+set -m
 GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$sleep_serve" bash -c "$(cat "$install")" --plain >/dev/null 2>&1 &
 sleep_pid=$!
 seen_dir=0
@@ -997,10 +999,16 @@ for _ in $(seq 1 50); do
   fi
   sleep 0.1
 done
-kill -INT "$sleep_pid" 2>/dev/null || true
-wait "$sleep_pid" 2>/dev/null || true
+kill -INT -- "-${sleep_pid}" 2>/dev/null || true
+sleep_rc=0
+wait "$sleep_pid" || sleep_rc=$?
+set +m
 if [[ "$seen_dir" -ne 1 ]]; then
   note "FAIL bash -c install did not create a parent temp directory before SIGINT"
+  fail=1
+fi
+if [[ "$sleep_rc" -ne 130 ]]; then
+  note "FAIL SIGINT did not exit 130: ${sleep_rc}"
   fail=1
 fi
 if [[ "$(install_dirs)" != "$before_dirs" ]]; then
@@ -1008,6 +1016,118 @@ if [[ "$(install_dirs)" != "$before_dirs" ]]; then
   fail=1
 fi
 rm -rf "$ok_serve" "$sleep_serve"
+# Piped answers must survive the clean re-exec.
+answer_serve="$(mktemp -d)"
+mkdir -p "${answer_serve}/scripts/lib"
+cat > "${answer_serve}/setup.sh" <<'EOF'
+#!/bin/bash
+IFS= read -r line || exit 1
+printf 'GOT_ANSWER:%s\n' "$line"
+EOF
+cp "$readout" "${answer_serve}/scripts/lib/readout.sh"
+python3 - "$answer_serve" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for rel in ("setup.sh", "scripts/lib/readout.sh"):
+    data = (root / rel).read_bytes()
+    rows.append(f"| `{rel}` | {len(data)} | `{hashlib.sha256(data).hexdigest()}` |")
+(root / "MANIFEST.md").write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
+)
+PY
+check_piped_answer() {
+  local label="$1"
+  shift
+  local out=""
+  out="$(printf 'piped-answer\n' | "$@" env GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$answer_serve" bash "$install" --plain 2>&1)" || true
+  if [[ "$out" != *"GOT_ANSWER:piped-answer"* ]]; then
+    note "FAIL piped answer did not survive ${label}: ${out}"
+    fail=1
+  fi
+}
+check_piped_answer "a normal re-exec"
+check_piped_answer "BASH_ENV" env BASH_ENV="$cbash_env"
+check_piped_answer "ENV" env ENV="$cbash_env"
+exported_answer=""
+exported_answer="$(
+  printf 'piped-answer\n' | {
+    # shellcheck disable=SC2317
+    exported_marker() { :; }
+    export -f exported_marker
+    GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$answer_serve" bash "$install" --plain
+  } 2>&1
+)" || true
+if [[ "$exported_answer" != *"GOT_ANSWER:piped-answer"* ]]; then
+  note "FAIL piped answer did not survive an exported function: ${exported_answer}"
+  fail=1
+fi
+rm -rf "$answer_serve"
+# curl | bash, simulated under a pty, must finish and must not execute typed text.
+pipe_out="$(
+  INSTALL="$install" CSERVE="$cserve" timeout 20 python3 - <<'PY'
+import os, pty, select, signal, sys, time
+deadline = time.time() + 15
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["GUEST_PORTAL_INSTALL_TEST"] = "1"
+    os.environ["GUEST_PORTAL_TEST_DIR"] = os.environ["CSERVE"]
+    os.execvp("bash", ["bash", "-c", 'cat "$INSTALL" | bash -s -- --plain'])
+chunks = []
+sent = False
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.3)
+    if ready:
+        try:
+            data = os.read(fd, 1024)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    text = b"".join(chunks)
+    if not sent and b"SHA-256 does not match MANIFEST.md" in text:
+        os.write(fd, b"echo INJECTED_OUTPUT\n")
+        sent = True
+    waited, _status = os.waitpid(pid, os.WNOHANG)
+    if waited == pid:
+        break
+else:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    sys.stderr.write("curl pipe install timed out\n")
+    sys.exit(1)
+sys.stdout.buffer.write(b"".join(chunks))
+PY
+)" || pipe_rc=$?
+pipe_rc=${pipe_rc:-0}
+if [[ "$pipe_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL curl | bash did not reach setup: ${pipe_out}"
+  fail=1
+fi
+if printf '%s\n' "$pipe_out" | grep -qx 'INJECTED_OUTPUT'; then
+  note "FAIL typed terminal text was executed as shell: ${pipe_out}"
+  fail=1
+fi
+# No controlling terminal: prompts warn and take the non-interactive path.
+notty_out=""
+notty_rc=0
+notty_out="$(
+  # shellcheck disable=SC2016
+  SETUP="$setup" timeout 15 setsid -w bash -c '
+    eval "$(sed -n "/^gp_tty_can_open()/,/^}/p" "$SETUP")"
+    eval "$(sed -n "/^gp_read_reply()/,/^}/p" "$SETUP")"
+    gp_read_reply answer 0 "Answer: "
+  ' </dev/null 2>&1
+)" || notty_rc=$?
+if [[ "$notty_rc" -eq 124 ]]; then
+  note "FAIL setup.sh hung when no terminal was available"
+  fail=1
+fi
+if [[ "$notty_rc" -eq 0 || "$notty_out" != *"No terminal is available for prompts"* ]]; then
+  note "FAIL setup.sh did not fall back when no terminal was available: ${notty_out}"
+  fail=1
+fi
 rm -f "$outside_copy" "$cbash_env"
 rm -rf "$cserve"
 
