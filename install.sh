@@ -70,7 +70,7 @@ done
 # The release must upload this exact file, built by scripts/build-release-tarball.sh.
 GP_RELEASE_TAG="v1.5.0"
 GP_TARBALL_URL="https://github.com/bon1wheel636/Guest-Portal/releases/download/${GP_RELEASE_TAG}/Guest-Portal-${GP_RELEASE_TAG}.tar.gz"
-GP_TARBALL_SHA256="c2aa99c0f894cd617277c8983dae24b31c8b5cbbdc7b1678500e4e3c2f437c32"
+GP_TARBALL_SHA256="ad43420f1d95134f60fc7b98f4c54dd843c92540fd6b2aa9761e8841f3027d66"
 
 gp_workdir=""
 

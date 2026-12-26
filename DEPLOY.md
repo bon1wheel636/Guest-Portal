@@ -16,6 +16,13 @@ Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_EN
 curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
 ```
 
+`env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms before `install.sh` starts. On a proxy-only host, download `install.sh` from the `v1.5.0` tag and run it with those variables set:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+HTTPS_PROXY=http://192.0.2.8:8080 HTTP_PROXY=http://192.0.2.8:8080 NO_PROXY=localhost,127.0.0.1 bash install.sh
+```
+
 The one-liner still works, but it inherits `BASH_ENV` from the current shell before `install.sh` can clear it. Prefer the download-then-`env -i bash` form above.
 
 Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads the pinned `Guest-Portal-v1.5.0.tar.gz` release asset, checks that tarball SHA-256, and only then extracts and runs `setup.sh`.
@@ -33,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/in
 bash install.sh --dry-run
 ```
 
+`env -i bash` clears the proxy variables. On a proxy-only host, run `bash install.sh --dry-run` with `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` set.
+
 Update an existing container from the host:
 
 ```bash
@@ -40,7 +49,9 @@ curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/in
 bash install.sh --update <ctid>
 ```
 
-`install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. A value that fails that check is dropped with a warning. On a host that needs a proxy, set the proxy variables before starting the installer.
+`env -i bash` clears the proxy variables. On a proxy-only host, run `bash install.sh --update <ctid>` with `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` set.
+
+`install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. A value that fails that check is dropped with a warning. `env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms, so a proxy-only host should download `install.sh` from the `v1.5.0` tag and run `bash install.sh` with the proxy variables set.
 
 Upgrade notes, if a checkout fails after this installer is published:
 
@@ -236,6 +247,8 @@ curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/i
 echo "<sha256>  install.sh" | sha256sum -c -
 bash install.sh --update <ctid>
 ```
+
+`env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. On a proxy-only host, download `install.sh` from the `v1.5.0` tag and run `bash install.sh --update <ctid>` with those variables set.
 
 Or, if you have a git checkout on the host:
 
