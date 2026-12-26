@@ -11,7 +11,7 @@ All notable changes to this project will be documented here.
 Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct create` flags, and prints a standard LXC build readout.
 
 ### Changed
-- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints an ASCII banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps.
+- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints a Guest Portal figlet banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps. Banner art comes from `READOUT_BANNER_ART` so the helper does not carry another product's name.
 - `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
 - Secrets are never written by the readout. The admin password and SMB password are shown only as `set` or `not set`.
 - `install.sh` downloads `setup.sh` and `scripts/lib/readout.sh` together so the curl bootstrap still works without git on the Proxmox host.

@@ -50,6 +50,24 @@ assert_mask() {
 
 plain_out="$(bash "$readout" --plain)"
 assert_contains "$plain_out" "Guest Portal" "plain banner name"
+assert_contains "$plain_out" "|  _ \\ ___  _ __| |_ __ _| |" "plain banner is Guest Portal figlet"
+helper_src="$(cat "$readout")"
+# The banner art and helper text must name this app. A derived-from credit
+# comment is the only allowed mention of another product.
+helper_without_credit="$(printf '%s\n' "$helper_src" | grep -Eiv 'derived from' || true)"
+banner_and_demo="$plain_out"$'\n'"$helper_without_credit"
+if printf '%s' "$banner_and_demo" | grep -Eiq 'lubelogger|lube logger|garage'; then
+  note "FAIL banner or helper still names another product"
+  fail=1
+fi
+if printf '%s' "$helper_src" | grep -Fq '/ /   __  __/ /_  ___'; then
+  note "FAIL helper still contains copied banner art from another product"
+  fail=1
+fi
+if [[ "$plain_out" != *"____                 _     ____"* ]]; then
+  note "FAIL plain banner art does not match Guest Portal"
+  fail=1
+fi
 assert_contains "$plain_out" "Using Default Install on node pve.example.com" "plain mode line"
 assert_contains "$plain_out" "PVE: pve-manager/9.0.0/placeholder  Kernel: 6.8.12-placeholder" "plain host line"
 assert_contains "$plain_out" "Engine commit: aaaaaaa (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" "plain engine sha"
@@ -79,7 +97,10 @@ assert_absent "$plain_out" $'\033[' "plain has no colour"
 
 nocolor_out="$(NO_COLOR=1 bash "$readout")"
 assert_contains "$nocolor_out" "[ok] Created LXC container <ctid>" "NO_COLOR uses plain marks"
+assert_contains "$nocolor_out" "Guest Portal" "NO_COLOR still prints the app name"
+assert_contains "$nocolor_out" "|  _ \\ ___  _ __| |_ __ _| |" "NO_COLOR still prints Guest Portal figlet"
 assert_absent "$nocolor_out" "✔️" "NO_COLOR has no check emoji"
+assert_absent "$nocolor_out" $'\033[' "NO_COLOR has no colour"
 
 # Captured stdout is not a terminal, so plain mode turns on without --plain.
 nontty_out="$(env -u NO_COLOR bash "$readout")"

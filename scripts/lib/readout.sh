@@ -270,23 +270,33 @@ readout_node_name() {
   hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown\n'
 }
 
+# Figlet-style art for this app. A caller may override READOUT_BANNER_ART
+# before readout_banner. The shared helper does not hard-code another
+# product's banner.
+READOUT_BANNER_ART="${READOUT_BANNER_ART:-}"
+if [[ -z "$READOUT_BANNER_ART" ]]; then
+  READOUT_BANNER_ART="$(cat <<'EOF'
+  ____                 _     ____            _        _
+ / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |
+| |  _| | | |/ _ \/ __| __| | |_) / _ \| '__| __/ _` | |
+| |_| | |_| |  __/\__ \ |_  |  __/ (_) | |  | || (_| | |
+ \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|
+EOF
+)"
+fi
+
 # readout_banner APP
 # Print an ASCII banner. APP is the product name shown under the art.
-# The art is original to this helper so a copied file does not depend on
-# an external header cache.
+# Art comes from READOUT_BANNER_ART so a copied helper can carry this
+# repository's figlet without depending on an external header cache.
 readout_banner() {
   local app="${1:-App}"
   printf '\n'
-  printf '%s\n' "${READOUT_C_CYAN}${READOUT_C_BOLD}"
-  cat <<'EOF'
-    __          __         __
-   / /   __  __/ /_  ___  / /___  ____ _____ ____  _____
-  / /   / / / / __ \/ _ \/ / __ \/ __ `/ __ `/ _ \/ ___/
- / /___/ /_/ / /_/ /  __/ / /_/ / /_/ / /_/ /  __/ /
-/_____/\__,_/_.___/\___/_/\____/\__, /\__, /\___/_/
-                               /____//____/
-EOF
-  printf '%s\n' "${READOUT_C_RESET}"
+  if [[ -n "${READOUT_BANNER_ART}" ]]; then
+    printf '%s\n' "${READOUT_C_CYAN}${READOUT_C_BOLD}"
+    printf '%s\n' "${READOUT_BANNER_ART}"
+    printf '%s\n' "${READOUT_C_RESET}"
+  fi
   printf '%s%s%s\n\n' "${READOUT_C_BOLD}" "$app" "${READOUT_C_RESET}"
 }
 
