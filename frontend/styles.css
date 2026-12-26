@@ -30,6 +30,22 @@ form {
   display: none !important;
 }
 
+.guest-code-divider {
+  margin: 20px 0;
+}
+
+.admin-status-ok,
+.guest-status-ok {
+  color: #1b7f37;
+  font-weight: bold;
+}
+
+.admin-status-bad,
+.guest-status-bad {
+  color: #b42318;
+  font-weight: bold;
+}
+
 label {
   margin-top: 1rem;
   margin-bottom: 0.3rem;

@@ -66,9 +66,9 @@
     }
 
     function statusBadge(ok, label) {
-      const color = ok ? '#1b7f37' : '#b42318';
       const text = ok ? (label || 'OK') : (label || 'Needs attention');
-      return `<span style="color:${color};font-weight:bold;">${escapeHtml(text)}</span>`;
+      const tone = ok ? 'admin-status-ok' : 'admin-status-bad';
+      return `<span class="${tone}">${escapeHtml(text)}</span>`;
     }
 
     const TAB_LOADERS = {
@@ -112,20 +112,20 @@
       const needsSetup = await checkSetupRequired();
       const loginBox = document.getElementById('adminLoginForm');
       if (needsSetup) {
-        setupBox.style.display = 'block';
-        loginBox.style.display = 'none';
-        adminContent.style.display = 'none';
+        setupBox.hidden = false;
+        loginBox.hidden = true;
+        adminContent.hidden = true;
         return;
       }
-      setupBox.style.display = 'none';
+      setupBox.hidden = true;
       const me = await authFetch('/admin-api/me');
       if (!me.ok) {
-        loginBox.style.display = 'block';
-        adminContent.style.display = 'none';
+        loginBox.hidden = false;
+        adminContent.hidden = true;
         return;
       }
-      loginBox.style.display = 'none';
-      adminContent.style.display = 'block';
+      loginBox.hidden = true;
+      adminContent.hidden = false;
       switchTab('overview');
     }
 
@@ -1090,11 +1090,11 @@
         const noText = document.getElementById('noBgText');
         if (data.backgroundImage) {
           img.src = data.backgroundImage;
-          img.style.display = 'block';
-          noText.style.display = 'none';
+          img.hidden = false;
+          noText.hidden = true;
         } else {
-          img.style.display = 'none';
-          noText.style.display = 'block';
+          img.hidden = true;
+          noText.hidden = false;
         }
       } catch (err) {
         console.error('Failed to load background:', err);
@@ -1437,7 +1437,7 @@
 
           const linkCodeBox = document.createElement('div');
           linkCodeBox.className = 'admin-link-code-box';
-          linkCodeBox.style.display = 'none';
+          linkCodeBox.hidden = true;
 
           const linkCodeBtn = document.createElement('button');
           linkCodeBtn.textContent = 'Generate Link Code';
@@ -1457,7 +1457,7 @@
                 <p class="admin-muted">Give this code or QR to the guest. It expires in ${escapeHtml(link.expiresIn || '10 minutes')}.</p>
                 <p class="admin-mono">${escapeHtml(link.linkUrl || '')}</p>
               `;
-              linkCodeBox.style.display = 'block';
+              linkCodeBox.hidden = false;
             } finally {
               linkCodeBtn.disabled = false;
             }

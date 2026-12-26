@@ -36,6 +36,7 @@ const {
   tightenSecretPermissions,
   listenHostFromConfig,
   trustProxySetting,
+  trustedProxyStartupWarning,
   csvEscape,
   validateEventName,
   ensureSetupToken,
@@ -93,7 +94,14 @@ const INCOMING_UPLOAD_DIR = '.incoming';
 // H2: Use JSON.parse(fs.readFileSync()) instead of require() to avoid module caching
 tightenSecretPermissions(configDir);
 const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8')) : {};
-app.set('trust proxy', trustProxySetting(config));
+const trustedProxyWarning = trustedProxyStartupWarning(config);
+if (trustedProxyWarning) console.error(trustedProxyWarning);
+try {
+  app.set('trust proxy', trustProxySetting(config));
+} catch (err) {
+  console.error(`WARNING: trustedProxy could not be applied (${err.message}). Ignoring it and trusting loopback only.`);
+  app.set('trust proxy', 'loopback');
+}
 const cookieSecret = readOrCreateSecret(cookieSecretPath(configDir));
 if (!config.adminHash || config.adminHash === '<bcrypt_hash_placeholder>') {
   ensureSetupToken(configDir);
@@ -1995,10 +2003,10 @@ const limiter = rateLimit({
     if (pathname === GUEST_HOME_PATH || pathname === '/guest/home-session' || pathname === EMBED_PATH) {
       return true;
     }
-    const cookie = req.headers.cookie || '';
-    const hasDashCookie = cookie.split(';').some(part => part.trim().startsWith(`${DASH_COOKIE_NAME}=`));
+    const dashToken = readCookie(req, DASH_COOKIE_NAME);
+    const dashGuest = dashToken ? getGuestSession(dashToken).guest : null;
     const guest = getGuestSession(guestTokenFromRequest(req)).guest;
-    return (hasDashCookie || Boolean(guest)) && looksLikeDashboardTraffic(pathname);
+    return (Boolean(dashGuest) || Boolean(guest)) && looksLikeDashboardTraffic(pathname);
   }
 });
 app.use(limiter);
@@ -2594,7 +2602,6 @@ app.post('/register', async (req, res) => {
 
   setGuestTokenCookie(res, req, registration.token);
   res.json({
-    token: registration.token,
     guest: registration.guest,
     returningDevice: false,
     browserUrl,

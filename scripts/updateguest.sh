@@ -1516,79 +1516,24 @@ reset_action_flags() {
   TRUSTED_PROXY_ARG=""
 }
 
-# Accept one or more IPv4/IPv6 addresses or CIDRs. Reject catch-alls and
-# prefixes shorter than /8 (IPv4) or /16 (IPv6). Prints the normalized list.
+# Accept one or more IPv4/IPv6 addresses or CIDRs. The rules live in
+# security-helpers.js so setup, updateguest, and the server agree.
 gp_normalize_trusted_proxy() {
   local raw="$1"
-  TRUSTED_PROXY_RAW="$raw" node -e '
-    const net = require("net");
-    const raw = String(process.env.TRUSTED_PROXY_RAW || "");
-    const parts = raw.split(",").map(part => part.trim()).filter(Boolean);
-    if (!parts.length) {
-      process.stderr.write("Enter at least one proxy address or CIDR.\n");
+  local helper=""
+  if [[ -n "${APP_PATH:-}" && -f "${APP_PATH}/security-helpers.js" ]]; then
+    helper="${APP_PATH}/security-helpers.js"
+  else
+    helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/security-helpers.js"
+  fi
+  TRUSTED_PROXY_RAW="$raw" TRUSTED_PROXY_HELPER="$helper" node -e '
+    const { normalizeTrustedProxy } = require(process.env.TRUSTED_PROXY_HELPER);
+    const result = normalizeTrustedProxy(process.env.TRUSTED_PROXY_RAW || "");
+    if (!result.ok) {
+      process.stderr.write(result.error + "\n");
       process.exit(1);
     }
-    function expandIpv6(address) {
-      const halves = address.split("::");
-      if (halves.length > 2) return null;
-      const head = halves[0] ? halves[0].split(":") : [];
-      const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-      if (head.some(part => !/^[0-9a-f]{1,4}$/i.test(part)) || tail.some(part => !/^[0-9a-f]{1,4}$/i.test(part))) return null;
-      const missing = 8 - head.length - tail.length;
-      if (halves.length === 1 && missing !== 0) return null;
-      if (halves.length === 2 && missing < 0) return null;
-      const words = (halves.length === 2 ? [...head, ...Array(missing).fill("0"), ...tail] : head).map(part => parseInt(part, 16));
-      return words.length === 8 ? words : null;
-    }
-    function mappedCatchAll(address, prefix) {
-      const words = expandIpv6(address.toLowerCase());
-      if (!words || prefix > 96) return false;
-      const masked = words.slice();
-      let bits = prefix;
-      for (let i = 0; i < 8; i++) {
-        if (bits >= 16) { bits -= 16; continue; }
-        if (bits <= 0) { masked[i] = 0; continue; }
-        masked[i] = masked[i] & (0xffff << (16 - bits));
-        bits = 0;
-      }
-      return masked[0] === 0 && masked[1] === 0 && masked[2] === 0 && masked[3] === 0 && masked[4] === 0 && masked[5] === 0xffff && masked[6] === 0 && masked[7] === 0;
-    }
-    const normalized = [];
-    for (const part of parts) {
-      const slash = part.lastIndexOf("/");
-      const address = slash === -1 ? part : part.slice(0, slash);
-      const prefixText = slash === -1 ? "" : part.slice(slash + 1);
-      const family = net.isIP(address);
-      if (!family) {
-        process.stderr.write("Not an IPv4 or IPv6 address or CIDR: " + part + "\n");
-        process.exit(1);
-      }
-      if (slash === -1) {
-        normalized.push(address);
-        continue;
-      }
-      if (!/^[0-9]+$/.test(prefixText)) {
-        process.stderr.write("CIDR prefix must be a number: " + part + "\n");
-        process.exit(1);
-      }
-      const prefix = Number(prefixText);
-      const max = family === 4 ? 32 : 128;
-      const min = family === 4 ? 8 : 16;
-      if (prefix < 0 || prefix > max) {
-        process.stderr.write("CIDR prefix is out of range: " + part + "\n");
-        process.exit(1);
-      }
-      if (prefix < min) {
-        process.stderr.write("Refusing a catch-all or too-short prefix: " + part + "\n");
-        process.exit(1);
-      }
-      if (family === 6 && mappedCatchAll(address, prefix)) {
-        process.stderr.write("Refusing a catch-all or too-short prefix: " + part + "\n");
-        process.exit(1);
-      }
-      normalized.push(address + "/" + prefix);
-    }
-    process.stdout.write(normalized.join(","));
+    process.stdout.write(result.value);
   '
 }
 

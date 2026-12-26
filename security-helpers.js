@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
+const proxyaddr = require('proxy-addr');
 
 const SECRET_FILE_MODE = 0o600;
 const SECRET_DIR_MODE = 0o700;
@@ -128,6 +129,10 @@ function ipv4FromMapped(host) {
   if (a === 0x2001 && b === 0) {
     return ipv4FromHextets(g ^ 0xffff, h ^ 0xffff);
   }
+  // Non-standard ::ffff:0:0:0:x:x embeds IPv4 after an extra zero hextet.
+  if (a === 0 && b === 0 && c === 0xffff && d === 0 && e === 0 && f === 0) {
+    return ipv4FromHextets(g, h);
+  }
   return '';
 }
 
@@ -202,10 +207,145 @@ function listenHostFromConfig(config) {
   return '127.0.0.1';
 }
 
+function ipv6Bytes(words) {
+  const bytes = Buffer.alloc(16);
+  words.forEach((word, index) => bytes.writeUInt16BE(word, index * 2));
+  return bytes;
+}
+
+function maskAddressBytes(bytes, prefix) {
+  const masked = Buffer.from(bytes);
+  const full = Math.floor(prefix / 8);
+  const remain = prefix % 8;
+  for (let i = full + (remain ? 1 : 0); i < masked.length; i += 1) masked[i] = 0;
+  if (remain) masked[full] &= (0xff << (8 - remain)) & 0xff;
+  return masked;
+}
+
+function rangeContainsPrefix(network, prefix, target, targetPrefix) {
+  if (prefix > targetPrefix) return false;
+  return maskAddressBytes(target, prefix).equals(network);
+}
+
+function ipv4Bytes(address) {
+  const octets = ipv4Octets(address);
+  if (!octets) return null;
+  return Buffer.from(octets);
+}
+
+function trustedProxyRangeError(address, prefix, family) {
+  if (family === 4) {
+    const bytes = ipv4Bytes(address);
+    if (!bytes) return 'Not an IPv4 address';
+    if (bytes.equals(Buffer.alloc(4))) return 'Refusing the unspecified address';
+    const network = maskAddressBytes(bytes, prefix);
+    if (rangeContainsPrefix(network, prefix, Buffer.alloc(4), 0)) {
+      return 'Refusing a range that covers all of IPv4';
+    }
+    return '';
+  }
+  const words = expandIpv6(address);
+  if (!words) return 'Not an IPv6 address';
+  const bytes = ipv6Bytes(words);
+  if (bytes.equals(Buffer.alloc(16))) return 'Refusing the unspecified address';
+  // Dotted tails are decoded by expandIpv6 before the mapped and compat checks.
+  if (ipv4FromMapped(address) === '0.0.0.0') return 'Refusing the unspecified address';
+  const network = maskAddressBytes(bytes, prefix);
+  if (rangeContainsPrefix(network, prefix, Buffer.alloc(16), 0)) {
+    return 'Refusing a range that covers all of IPv6';
+  }
+  const covers = [
+    // IPv4-compatible ::/96, IPv4-mapped ::ffff:0:0/96, SIIT ::ffff:0:0:0/96,
+    // NAT64 64:ff9b::/96, and ::ffff:0:0:0:0/96 each embed every IPv4 address.
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0]),
+    Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]),
+    Buffer.from([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    Buffer.from([0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  ];
+  for (const target of covers) {
+    if (rangeContainsPrefix(network, prefix, target, 96)) {
+      return 'Refusing a range that covers all of IPv4';
+    }
+  }
+  // Teredo 2001::/32 embeds every client IPv4 address.
+  const teredo = Buffer.from([0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  if (rangeContainsPrefix(network, prefix, teredo, 32)) {
+    return 'Refusing a range that covers all of IPv4';
+  }
+  return '';
+}
+
+// Accept loopback, or one or more IPv4/IPv6 addresses or CIDRs.
+// IPv4 prefixes must be /16 or longer. IPv6 prefixes must be /32 or longer.
+function normalizeTrustedProxy(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: false, error: 'Enter at least one proxy address or CIDR.' };
+  if (text === 'loopback') return { ok: true, value: 'loopback' };
+  const parts = text.split(',').map(part => part.trim()).filter(Boolean);
+  if (!parts.length) return { ok: false, error: 'Enter at least one proxy address or CIDR.' };
+  const normalized = [];
+  for (const part of parts) {
+    if (part.includes('%')) {
+      return { ok: false, error: `Refusing a zone ID: ${part}` };
+    }
+    const slash = part.lastIndexOf('/');
+    const address = slash === -1 ? part : part.slice(0, slash);
+    const prefixText = slash === -1 ? '' : part.slice(slash + 1);
+    const family = net.isIP(address);
+    if (!family) return { ok: false, error: `Not an IPv4 or IPv6 address or CIDR: ${part}` };
+    const canonical = family === 4 ? address : address.toLowerCase();
+    let prefix = family === 4 ? 32 : 128;
+    if (slash !== -1) {
+      if (!/^[0-9]+$/.test(prefixText)) {
+        return { ok: false, error: `CIDR prefix must be a number: ${part}` };
+      }
+      prefix = Number(prefixText);
+      const max = family === 4 ? 32 : 128;
+      const min = family === 4 ? 16 : 32;
+      if (prefix < 0 || prefix > max) {
+        return { ok: false, error: `CIDR prefix is out of range: ${part}` };
+      }
+      if (prefix < min) {
+        return { ok: false, error: `Refusing a catch-all or too-short prefix: ${part}` };
+      }
+    }
+    const rangeError = trustedProxyRangeError(canonical, prefix, family);
+    if (rangeError) return { ok: false, error: `${rangeError}: ${part}` };
+    normalized.push(slash === -1 ? canonical : `${canonical}/${prefix}`);
+  }
+  const value = normalized.join(',');
+  if (!expressCanCompileTrustedProxy(value)) {
+    return { ok: false, error: `Express cannot compile this trusted proxy value: ${text}` };
+  }
+  return { ok: true, value };
+}
+
+function expressCanCompileTrustedProxy(value) {
+  try {
+    const parts = String(value || '').split(',').map(part => part.trim()).filter(Boolean);
+    if (!parts.length) return false;
+    proxyaddr.compile(parts);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function trustProxySetting(config) {
   const raw = config && typeof config.trustedProxy === 'string' ? config.trustedProxy.trim() : '';
   if (!raw) return 'loopback';
-  return raw;
+  const normalized = normalizeTrustedProxy(raw);
+  if (!normalized.ok || !expressCanCompileTrustedProxy(normalized.value)) return 'loopback';
+  return normalized.value;
+}
+
+function trustedProxyStartupWarning(config) {
+  const raw = config && typeof config.trustedProxy === 'string' ? config.trustedProxy.trim() : '';
+  if (!raw || raw === 'loopback') return '';
+  const normalized = normalizeTrustedProxy(raw);
+  if (normalized.ok) return '';
+  return `WARNING: trustedProxy ${JSON.stringify(raw)} is invalid or a catch-all (${normalized.error}). Ignoring it and trusting loopback only.`;
 }
 
 function csvEscape(value) {
@@ -323,7 +463,7 @@ function securityHeaders(req) {
     'Content-Security-Policy': [
       "default-src 'self'",
       "img-src 'self' data: blob:",
-      "style-src 'self' 'unsafe-inline'",
+      "style-src 'self'",
       "script-src 'self'",
       "connect-src 'self'",
       "frame-src 'self'",
@@ -364,7 +504,10 @@ module.exports = {
   isBlockedCheckAddress,
   hostnameLooksBlocked,
   listenHostFromConfig,
+  normalizeTrustedProxy,
   trustProxySetting,
+  trustedProxyStartupWarning,
+  expressCanCompileTrustedProxy,
   csvEscape,
   EVENT_NAME_PATTERN,
   validateEventName,

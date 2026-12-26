@@ -98,8 +98,8 @@
 
       let html = '<ul class="guest-file-list">';
       result.details.forEach(file => {
-        const color = file.ok ? '#1b7f37' : '#b42318';
-        html += `<li><strong>${escapeHtml(file.name)}</strong> (${formatBytes(file.size)}) - <span style="color:${color};">${escapeHtml(file.message)}</span></li>`;
+        const tone = file.ok ? 'guest-status-ok' : 'guest-status-bad';
+        html += `<li><strong>${escapeHtml(file.name)}</strong> (${formatBytes(file.size)}) - <span class="${tone}">${escapeHtml(file.message)}</span></li>`;
       });
       html += '</ul>';
 

@@ -1092,7 +1092,28 @@ esac
 gp_set_remote_proxy_listen() {
   local listen_ip="$1"
   local proxy_ip="$2"
-  local listen_b64 proxy_b64
+  local listen_b64 proxy_b64 proxy_ok=1 normalized=""
+  if [[ -n "$proxy_ip" ]]; then
+    proxy_b64=$(printf '%s' "$proxy_ip" | base64 -w0)
+    if normalized=$(pct exec "$CT_ID" -- bash -c "
+      proxy=\$(printf '%s' '$proxy_b64' | base64 -d)
+      PROXY_RAW=\"\$proxy\" node -e '
+        const { normalizeTrustedProxy } = require(\"/opt/guest-portal/security-helpers.js\");
+        const result = normalizeTrustedProxy(process.env.PROXY_RAW || \"\");
+        if (!result.ok) {
+          process.stderr.write(result.error + \"\\n\");
+          process.exit(1);
+        }
+        process.stdout.write(result.value);
+      '
+    "); then
+      proxy_ip="$normalized"
+    else
+      proxy_ok=0
+      proxy_ip=""
+      echo -e "${INFO}${YW}That proxy address was refused. trustedProxy stays loopback-only.${CL}"
+    fi
+  fi
   listen_b64=$(printf '%s' "$listen_ip" | base64 -w0)
   proxy_b64=$(printf '%s' "$proxy_ip" | base64 -w0)
   pct exec "$CT_ID" -- bash -c "
@@ -1101,6 +1122,9 @@ gp_set_remote_proxy_listen() {
     chmod 600 /etc/guest-portal/config.json
     systemctl restart guest-portal
   "
+  if [[ "$proxy_ok" -eq 0 ]]; then
+    return 0
+  fi
 }
 
 # Detect container IP

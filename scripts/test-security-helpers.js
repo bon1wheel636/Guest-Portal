@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('assert');
+const express = require('express');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -9,6 +10,9 @@ const {
   validateEventName,
   listenHostFromConfig,
   trustProxySetting,
+  normalizeTrustedProxy,
+  trustedProxyStartupWarning,
+  expressCanCompileTrustedProxy,
   hostnameLooksBlocked,
   clientIpMatches,
   signUnifiClientCookie,
@@ -38,6 +42,26 @@ function main() {
   assert.strictEqual(listenHostFromConfig({ adminHash: 'already-configured' }), '0.0.0.0');
   assert.strictEqual(trustProxySetting({}), 'loopback');
   assert.strictEqual(trustProxySetting({ trustedProxy: '192.0.2.8' }), '192.0.2.8');
+  assert.strictEqual(trustProxySetting({ trustedProxy: '::ffff:0.0.0.0/96' }), 'loopback');
+  assert.strictEqual(trustProxySetting({ trustedProxy: '0.0.0.0' }), 'loopback');
+  assert.ok(trustedProxyStartupWarning({ trustedProxy: '::/0' }).includes('trusting loopback only'));
+  assert.strictEqual(trustedProxyStartupWarning({ trustedProxy: '192.0.2.8' }), '');
+  assert.strictEqual(normalizeTrustedProxy('192.0.2.8,2001:db8::8').ok, true);
+  assert.strictEqual(normalizeTrustedProxy('::ffff:0.0.0.0/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::FFFF:0.0.0.0/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::0.0.0.0/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('192.0.2.8,::0.0.0.0/96').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::ffff:0.0.0.0/96,2001:db8::8').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('::ffff:0.0.0.0').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('2001:db8::8%eth0').ok, false);
+  assert.strictEqual(normalizeTrustedProxy('2001:db8::/32').ok, true);
+  assert.strictEqual(normalizeTrustedProxy('192.0.2.0/16').ok, true);
+  assert.strictEqual(expressCanCompileTrustedProxy('192.0.2.8'), true);
+  assert.strictEqual(expressCanCompileTrustedProxy('::0.0.0.0/96'), false);
+  assert.strictEqual(trustProxySetting({ trustedProxy: '::0.0.0.0/96' }), 'loopback');
+  const trustApp = express();
+  assert.doesNotThrow(() => trustApp.set('trust proxy', trustProxySetting({ trustedProxy: '::0.0.0.0/96' })));
+  assert.doesNotThrow(() => trustApp.set('trust proxy', trustProxySetting({ trustedProxy: 'not-a-proxy' })));
 
   assert.strictEqual(hostnameLooksBlocked('127.0.0.1'), true);
   assert.strictEqual(hostnameLooksBlocked('localhost'), true);
@@ -76,6 +100,8 @@ function main() {
     '64:ff9b:1:7f00:0:100::',
     '[64:ff9b:1:7f00:0:100::]',
     '0:0:0:0:ffff:0:7f00:1',
+    '::ffff:0:0:0:7f00:1',
+    '[::ffff:0:0:0:7f00:1]',
     '2001:0:0:0:0:0:80ff:fffe'
   ];
   for (const host of blockedHosts) {
@@ -103,6 +129,8 @@ function main() {
   assert.ok(headers['Content-Security-Policy'].includes("default-src 'self'"));
   assert.ok(headers['Content-Security-Policy'].includes("script-src 'self'"));
   assert.ok(!headers['Content-Security-Policy'].includes("script-src 'self' 'unsafe-inline'"));
+  assert.ok(headers['Content-Security-Policy'].includes("style-src 'self'"));
+  assert.ok(!headers['Content-Security-Policy'].includes("unsafe-inline"));
   assert.ok(headers['Strict-Transport-Security']);
   assert.ok(!securityHeaders({ secure: false })['Strict-Transport-Security']);
 

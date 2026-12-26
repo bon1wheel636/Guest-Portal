@@ -8,7 +8,7 @@
 </head>
 <body>
   <div class="container admin-container">
-    <div id="adminSetupForm" style="display:none;">
+    <div id="adminSetupForm" hidden>
       <h2>Initial Admin Setup</h2>
       <p>No admin account configured. Create one to get started.</p>
       <form id="setupForm">
@@ -27,7 +27,7 @@
       </form>
     </div>
 
-    <div id="adminLoginForm" style="display:none;">
+    <div id="adminLoginForm" hidden>
       <h2>Admin Sign In</h2>
       <form id="loginForm">
         <label for="loginUser">Username</label>
@@ -39,7 +39,7 @@
       </form>
     </div>
 
-    <div id="adminContent" style="display:none;">
+    <div id="adminContent" hidden>
       <header class="admin-header">
         <div>
           <h1>Admin Panel</h1>
@@ -85,7 +85,7 @@
 
         <h2>Landing Page Background</h2>
         <div id="bgPreview" class="admin-card">
-          <img id="bgImage" src="" alt="Current background" class="admin-bg-preview" style="display:none;" />
+          <img id="bgImage" src="" alt="Current background" class="admin-bg-preview" hidden />
           <p id="noBgText">No background image set</p>
         </div>
         <form id="bgForm" enctype="multipart/form-data" class="admin-card">
