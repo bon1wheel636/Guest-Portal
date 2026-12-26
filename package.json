@@ -1,6 +1,6 @@
 {
   "name": "guest-portal",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Self-hosted guest Wi-Fi portal with photo uploads and Smart Home integration",
   "main": "server.js",
   "engines": {

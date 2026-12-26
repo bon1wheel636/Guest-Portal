@@ -16,7 +16,7 @@ APP_USER="guestportal"
 APP_GROUP="guestportal"
 LEGACY_DIR="/root/guest-portal"
 SERVICE_NAME="guest-portal"
-GUEST_PORTAL_VERSION="1.4.2"
+GUEST_PORTAL_VERSION="1.4.3"
 # Directory containing this script. /usr/local/bin when the command is installed,
 # scripts/ when it is run from a checkout.
 GP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

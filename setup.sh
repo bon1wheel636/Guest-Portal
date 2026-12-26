@@ -1,6 +1,55 @@
 #!/usr/bin/env bash
 # Guest Portal LXC Setup Script
 # https://github.com/bon1wheel636/guest-portal
+#
+# Run this from a clean root shell. Do not export BASH_ENV or ENV.
+
+# Re-exec once with a minimal environment so BASH_ENV, imported functions,
+# and an inherited PATH cannot run ahead of helper loading.
+if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
+  _gp_src="${BASH_SOURCE[0]:-}"
+  if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
+    case "$_gp_src" in
+      /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
+      *)
+        _gp_env=(
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          HOME="${HOME:-/root}"
+          TERM="${TERM:-dumb}"
+          LANG="${LANG:-C.UTF-8}"
+          USER="${USER:-root}"
+          GP_INSTALLER_CLEAN=1
+        )
+        [[ -n "${GUEST_PORTAL_BOOTSTRAP_REF+x}" ]] && _gp_env+=("GUEST_PORTAL_BOOTSTRAP_REF=${GUEST_PORTAL_BOOTSTRAP_REF}")
+        [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
+        # Brackets are literal here. A backslash-escaped ] ends the class in bash.
+        _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
+        for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+          if [[ -n "${!_gp_proxy+x}" ]]; then
+            _gp_proxy_val="${!_gp_proxy}"
+            if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
+              && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
+              _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
+            fi
+          fi
+        done
+        exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_src" "$@"
+        ;;
+    esac
+  fi
+fi
+unset BASH_ENV ENV
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Drop functions imported from the environment before this script defines its own.
+if [[ -n "${GP_INSTALLER_CLEAN:-}" ]]; then
+  :
+else
+  while IFS= read -r _gp_fn; do
+    [[ -n "$_gp_fn" ]] || continue
+    unset -f "$_gp_fn" 2>/dev/null || true
+  done < <(builtin declare -F | while IFS= read -r _gp_decl; do printf '%s\n' "${_gp_decl##* }"; done)
+fi
+unset -f source command builtin 2>/dev/null || true
 
 set -euo pipefail
 
@@ -19,12 +68,6 @@ CM="${TAB}✔️${TAB}"
 CROSS="${TAB}✖${TAB}"
 INFO="${TAB}💡${TAB}"
 CONTAINERID="${TAB}🆔${TAB}"
-HOSTNAME_ICON="${TAB}🏠${TAB}"
-DISKSIZE="${TAB}💾${TAB}"
-CPUCORE="${TAB}🧠${TAB}"
-RAMSIZE="${TAB}🛠️${TAB}"
-BRIDGE_ICON="${TAB}🌉${TAB}"
-NETWORK="${TAB}📡${TAB}"
 GATEWAY="${TAB}🌐${TAB}"
 CREATING="${TAB}🚀${TAB}"
 # Icon prefix kept with the other status labels. Current prompts do not print it.
@@ -32,23 +75,24 @@ CREATING="${TAB}🚀${TAB}"
 STORAGE="${TAB}📸${TAB}"
 PROXY="${TAB}🔒${TAB}"
 
-msg_info() { echo -ne "${TAB}⏳${TAB}${YW}${1}...${CL}"; }
-msg_ok() { echo -e "\r${CM}${GN}${1}${CL}"; }
-msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
+msg_error() { printf '\r%b' "${CROSS}${RD}"; printf '%s' "${1}"; printf '%b\n' "${CL}" >&2; }
 
 DRY_RUN=false
 UPDATE_MODE=false
 UPDATE_CT_ID=""
+PLAIN_MODE=false
+SETUP_ARGS=("$@")
 
 usage() {
-  echo "Usage: bash install.sh [--branch <name>] [--dry-run] [--update [ctid]]"
-  echo "       bash setup.sh [--dry-run] [--update [ctid]]"
+  echo "Usage: bash install.sh [--branch <name>] [--dry-run] [--update [ctid]] [--plain]"
+  echo "       bash setup.sh [--dry-run] [--update [ctid]] [--plain]"
   echo ""
   echo "  On Proxmox, prefer install.sh so git is not required on the host:"
   echo "    bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)\""
   echo ""
   echo "  --dry-run       Show the selected plan and stop before making changes"
   echo "  --update [ctid] Update an existing Guest Portal LXC instead of creating a new one"
+  echo "  --plain         Print the LXC build readout with no emoji and no colour"
   echo "  --help          Show this help"
 }
 
@@ -56,6 +100,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      shift
+      ;;
+    --plain)
+      PLAIN_MODE=true
       shift
       ;;
     --update)
@@ -81,30 +129,20 @@ done
 
 header_info() {
   clear
-  echo -e "${BL}"
-  echo '   ____                 _     ____            _        _ '
-  echo '  / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |'
-  echo ' | |  _| | | |/ _ \/ __| __| | |_) / _ \|  __| __/ _` | |'
-  echo ' | |_| | |_| |  __/\__ \ |_  |  __/ (_) | |  | || (_| | |'
-  echo '  \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|'
-  echo -e "${CL}"
+  if declare -F readout_banner >/dev/null 2>&1; then
+    readout_banner "Guest Portal"
+  else
+    echo -e "${BL}"
+    echo '   ____                 _     ____            _        _ '
+    echo '  / ___|_   _  ___  ___| |_  |  _ \ ___  _ __| |_ __ _| |'
+    echo ' | |  _| | | |/ _ \/ __| __| | |_) / _ \|  __| __/ _` | |'
+    echo ' | |_| | |_| |  __/\__ \ |_  |  __/ (_) | |  | || (_| | |'
+    echo '  \____|\__,_|\___||___/\__| |_|   \___/|_|   \__\__,_|_|'
+    echo -e "${CL}"
+  fi
   echo -e "${TAB}${DGN}Proxmox LXC Installer${CL}"
   echo ""
 }
-
-# ─── Pre-flight Checks ─────────────────────────────────────────────────────
-
-header_info
-
-if [[ "$(id -u)" -ne 0 ]]; then
-  msg_error "This script must be run as root on a Proxmox host."
-  exit 1
-fi
-
-if ! command -v pct &>/dev/null; then
-  msg_error "pct command not found. Run this script on a Proxmox host."
-  exit 1
-fi
 
 # ─── Defaults ───────────────────────────────────────────────────────────────
 
@@ -194,13 +232,310 @@ install_updateguest_command() {
 }
 
 resolve_script_dir() {
-  local source="${BASH_SOURCE[0]}"
-  if [[ -n "$source" && -f "$source" ]]; then
-    cd "$(dirname "$source")" && pwd
-    return 0
-  fi
-  return 1
+  local source="${BASH_SOURCE[0]:-}"
+  local real=""
+  # A pipe, stdin, or process substitution is not a checkout. /dev/fd
+  # paths can look like files, so reject them before readlink.
+  [[ -n "$source" ]] || return 1
+  case "$source" in
+    /dev/fd/*|/proc/*/fd/*|/dev/stdin|-) return 1 ;;
+  esac
+  [[ -f "$source" ]] || return 1
+  # Absolute readlink, so an inherited PATH or an exported function
+  # cannot point this at another helper.
+  real="$(/usr/bin/readlink -f "$source" 2>/dev/null || true)"
+  [[ -n "$real" && -f "$real" ]] || return 1
+  case "$real" in
+    /dev/fd/*|/proc/*/fd/*|/dev/stdin) return 1 ;;
+  esac
+  /usr/bin/dirname "$real"
 }
+
+# Owner is root or the owner of this script. Group or other write is refused.
+gp_mode_owner_ok() {
+  local path="$1"
+  local script_uid="$2"
+  local uid="" mode=""
+  uid="$(/usr/bin/stat -c %u "$path")"
+  mode="$(/usr/bin/stat -c %a "$path")"
+  if [[ "$uid" != "0" && "$uid" != "$script_uid" ]]; then
+    return 1
+  fi
+  if (( (8#$mode & 8#022) != 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+# Walk scripts/lib/readout.sh under the resolved script directory.
+# Every component must be a real directory or file, not a symlink, and
+# must stay owned by root or the script owner without group/other write.
+gp_helper_path_ok() {
+  local script_dir="$1"
+  local script_uid="$2"
+  local part="" current="$script_dir"
+  local resolved=""
+  gp_mode_owner_ok "$script_dir" "$script_uid" || return 1
+  for part in scripts lib readout.sh; do
+    current="${current}/${part}"
+    [[ -e "$current" && ! -L "$current" ]] || return 1
+    gp_mode_owner_ok "$current" "$script_uid" || return 1
+  done
+  [[ -f "$current" ]] || return 1
+  resolved="$(/usr/bin/readlink -f "$current" 2>/dev/null || true)"
+  [[ -n "$resolved" && "$resolved" == "$current" ]] || return 1
+  case "$resolved" in
+    "$script_dir"/*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$resolved"
+}
+
+gp_manifest_sha256() {
+  local manifest="$1"
+  local relpath="$2"
+  local line="" rest="" hash=""
+  local prefix="| \`${relpath}\` |"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$prefix"* ]]; then
+      rest="${line##*| \`}"
+      hash="${rest%%\`*}"
+      printf '%s' "$hash"
+      return 0
+    fi
+  done < "$manifest"
+}
+
+gp_verify_against_manifest() {
+  local file="$1"
+  local relpath="$2"
+  local manifest="$3"
+  local expect="" got="" out=""
+  expect="$(gp_manifest_sha256 "$manifest" "$relpath")"
+  out="$(/usr/bin/sha256sum -- "$file")"
+  got="${out%% *}"
+  if [[ -z "$expect" || "$got" != "$expect" ]]; then
+    msg_error "Refusing ${relpath}: SHA-256 does not match MANIFEST.md."
+    exit 1
+  fi
+}
+
+# Load the shared LXC build readout helper from the real directory that
+# holds this script. A git checkout and install.sh both place the helper
+# there. Never source a helper from the caller's working directory, and
+# never download one: setup.sh runs as root, the v1.4.0 pin does not
+# contain this file, and unverified remote code must not be sourced.
+# A piped or process-substituted setup.sh must use install.sh instead.
+# A git checkout is hashed against MANIFEST.md next to setup.sh.
+gp_load_readout() {
+  local gp_readout_lib=""
+  local script_dir="" script_real="" script_uid="" manifest=""
+  # Ignore an inherited gp_readout_lib. Only the helper next to this
+  # script may be sourced. No other inherited variable chooses the path.
+  if script_dir="$(resolve_script_dir)"; then
+    script_real="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
+    script_uid="$(/usr/bin/stat -c %u "$script_real")"
+    manifest="${script_dir}/MANIFEST.md"
+    if [[ -f "$manifest" && ! -L "$manifest" ]] && gp_mode_owner_ok "$manifest" "$script_uid"; then
+      gp_verify_against_manifest "$script_real" "setup.sh" "$manifest"
+      if gp_readout_lib="$(gp_helper_path_ok "$script_dir" "$script_uid")"; then
+        gp_verify_against_manifest "$gp_readout_lib" "scripts/lib/readout.sh" "$manifest"
+      else
+        gp_readout_lib=""
+      fi
+    fi
+  fi
+  if [[ -z "$gp_readout_lib" ]]; then
+    msg_error "Missing scripts/lib/readout.sh next to setup.sh. Use install.sh or a git checkout."
+    exit 1
+  fi
+  # Hash again immediately before source.
+  gp_verify_against_manifest "$gp_readout_lib" "scripts/lib/readout.sh" "$manifest"
+  # shellcheck source=scripts/lib/readout.sh
+  # shellcheck disable=SC1091
+  builtin source "$gp_readout_lib"
+}
+
+gp_xtrace_save=""
+gp_xtrace_off() {
+  gp_xtrace_save="$-"
+  set +x
+}
+gp_xtrace_restore() {
+  case "$gp_xtrace_save" in
+    *x*) set -x ;;
+  esac
+  gp_xtrace_save=""
+}
+
+gp_enable_readout_messages() {
+  msg_info() { readout_step_start "$1"; }
+  msg_ok() { readout_step_ok "$1"; }
+  msg_error() {
+    if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+      readout_step_fail "$1" >&2
+    else
+      readout_fail "$1" >&2
+    fi
+  }
+}
+
+gp_readout_on_err() {
+  local rc="${1:-1}"
+  trap - ERR INT
+  if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+    readout_step_fail || true
+  fi
+  exit "$rc"
+}
+
+gp_readout_on_int() {
+  trap - ERR INT
+  if [[ "${READOUT_STEP_OPEN:-0}" == "1" ]]; then
+    readout_step_fail || true
+  fi
+  exit 130
+}
+
+gp_commit_pair() {
+  local dir="${1:-}"
+  local short full
+  if [[ -n "$dir" ]]; then
+    read -r short full < <(readout_git_sha "$dir")
+  else
+    short="unavailable"
+    full="unavailable"
+  fi
+  printf '%s %s\n' "$short" "$full"
+}
+
+gp_print_commit_lines() {
+  local dir="" short full
+  if dir="$(resolve_script_dir)"; then
+    :
+  else
+    dir=""
+  fi
+  read -r short full < <(gp_commit_pair "$dir")
+  if [[ "$full" == "unavailable" ]]; then
+    printf 'Engine commit: unavailable\n'
+    printf 'Scripts commit: unavailable\n'
+    printf 'Script commit: unavailable\n'
+  else
+    printf 'Engine commit: %s (%s)\n' "$short" "$full"
+    printf 'Scripts commit: %s (%s)\n' "$short" "$full"
+    readout_script_sha "$dir"
+  fi
+  printf 'Bootstrap ref: %s\n' "$var_bootstrap_ref"
+}
+
+gp_print_build_readout() {
+  local mode="$1"
+  local os_label="${2:-debian 13 preferred, debian 12 fallback}"
+  local storage_label="${3:-auto (local-lvm or local-zfs)}"
+  local ipv4_label="${CT_IP_DISPLAY}"
+  if [[ "${ipv4_label}" == "DHCP" ]]; then
+    ipv4_label="dhcp"
+  fi
+
+  readout_mode "$mode" "$(readout_node_name)"
+  readout_host_line
+  gp_print_commit_lines
+
+  # readout_settings_block reads these names. They stay unexported.
+  # shellcheck disable=SC2034
+  READOUT_OS="$os_label"
+  # shellcheck disable=SC2034
+  READOUT_CT_TYPE="$(printf '%s' "$CT_PRIVILEGE_DISPLAY" | tr '[:upper:]' '[:lower:]')"
+  # shellcheck disable=SC2034
+  READOUT_CT_ID="$CT_ID"
+  # shellcheck disable=SC2034
+  READOUT_HOSTNAME="$CT_HOSTNAME"
+  # shellcheck disable=SC2034
+  READOUT_DISK="${CT_DISK} GB on ${storage_label}"
+  # shellcheck disable=SC2034
+  READOUT_CORES="$CT_CPU"
+  # shellcheck disable=SC2034
+  READOUT_RAM="${CT_RAM} MiB"
+  # shellcheck disable=SC2034
+  READOUT_BRIDGE="$CT_BRIDGE"
+  # shellcheck disable=SC2034
+  READOUT_IPV4="$ipv4_label"
+  # shellcheck disable=SC2034
+  READOUT_IPV6="off"
+  # shellcheck disable=SC2034
+  READOUT_FUSE="disabled"
+  # shellcheck disable=SC2034
+  READOUT_NESTING="enabled"
+  # shellcheck disable=SC2034
+  READOUT_KEYCTL="disabled"
+  # shellcheck disable=SC2034
+  READOUT_GPU="none"
+  # shellcheck disable=SC2034
+  READOUT_PROTECTION="disabled"
+  # shellcheck disable=SC2034
+  READOUT_TIMEZONE="host"
+  # shellcheck disable=SC2034
+  READOUT_VERBOSE="off"
+  readout_settings_block
+  if [[ -n "${CT_GATEWAY:-}" ]]; then
+    readout_setting "$READOUT_ICON_IPV4" "Gateway" "$CT_GATEWAY"
+  fi
+  if [[ -n "${CT_DNS:-}" ]]; then
+    readout_setting "" "DNS" "$CT_DNS"
+  fi
+  readout_setting "" "Storage" "$storage_label"
+  # The admin password is asked later. Do not claim it is unset yet.
+  readout_setting "" "Admin password" "pending"
+}
+
+gp_local_settings_line() {
+  local path="/var/lib/guest-portal/settings.local"
+  if [[ -L "$path" ]]; then
+    readout_fail "Local settings/defaults: ${path} is a symlink"
+  elif [[ -f "$path" ]]; then
+    readout_validated "Local settings/defaults: present"
+  elif [[ -e "$path" ]]; then
+    readout_fail "Local settings/defaults: ${path} is not a regular file"
+  else
+    readout_validated "Local settings/defaults: not saved on this host"
+  fi
+}
+
+gp_print_validation_lines() {
+  local storage_line=""
+  if storage_line="$(readout_storage_line "$var_rootfs_storage")"; then
+    readout_validated "Storage ${storage_line}"
+  else
+    readout_fail "Storage ${storage_line}"
+  fi
+  readout_validated "Template present and valid: ${var_os_template}"
+  gp_local_settings_line
+}
+
+gp_load_readout
+if [[ "$PLAIN_MODE" == "true" ]]; then
+  readout_init --plain
+else
+  readout_init "${SETUP_ARGS[@]}"
+fi
+gp_enable_readout_messages
+trap 'gp_readout_on_err $?' ERR
+trap gp_readout_on_int INT
+
+# ─── Pre-flight Checks ─────────────────────────────────────────────────────
+
+header_info
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  msg_error "This script must be run as root on a Proxmox host."
+  exit 1
+fi
+
+if ! command -v pct &>/dev/null; then
+  msg_error "pct command not found. Run this script on a Proxmox host."
+  exit 1
+fi
 
 fetch_nginx_template() {
   local dest="$1"
@@ -365,15 +700,22 @@ update_existing_install() {
   header_info
   echo -e "${TAB}${BOLD}Update Existing Guest Portal Install${CL}"
   echo ""
-  echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${target_ct}${CL}"
+  readout_mode "Update" "$(readout_node_name)"
+  readout_host_line
+  gp_print_commit_lines
+  readout_setting "$READOUT_ICON_ID" "CT ID" "$target_ct"
   echo -e "${INFO}${YW}The updater prompts before code, service, app state, NAS path, or restart changes.${CL}"
   echo ""
 
   if [[ "$DRY_RUN" == "true" ]]; then
     echo -e "${TAB}${BOLD}Dry run only. Planned checks:${CL}"
-    echo -e "${TAB}  - Detect app path (${var_app_dir} or legacy /root/guest-portal)"
+    printf '%s' "${TAB}  - Detect app path ("
+    printf '%s' "${var_app_dir}"
+    printf '%s\n' " or legacy /root/guest-portal)"
     echo -e "${TAB}  - Update git checkout and npm dependencies if approved"
-    echo -e "${TAB}  - Ensure ${var_app_user} service user and ownership if approved"
+    printf '%s' "${TAB}  - Ensure "
+    printf '%s' "${var_app_user}"
+    printf '%s\n' " service user and ownership if approved"
     echo -e "${TAB}  - Rewrite hardened systemd service if approved"
     echo -e "${TAB}  - Optionally validate and set a NAS upload path"
     echo -e "${TAB}  - Restart guest-portal only if approved"
@@ -525,7 +867,9 @@ if [[ "$SETTINGS_CHOICE" == "2" ]]; then
 
   # Validate CT ID is not in use
   while pct status "$CT_ID" &>/dev/null; do
-    echo -e "${TAB}${RD}CT ID ${CT_ID} is already in use.${CL}"
+    printf '%b' "${TAB}${RD}CT ID "
+    printf '%s' "${CT_ID}"
+    printf '%b\n' " is already in use.${CL}"
     read -r -p "  Container ID: " CT_ID
   done
 
@@ -595,14 +939,11 @@ fi
 header_info
 echo -e "${TAB}${BOLD}Container Configuration Summary${CL}"
 echo ""
-echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}"
-echo -e "${HOSTNAME_ICON}${BOLD}${DGN}Hostname: ${BGN}${CT_HOSTNAME}${CL}"
-echo -e "${DISKSIZE}${BOLD}${DGN}Disk Size: ${BGN}${CT_DISK} GB${CL}"
-echo -e "${CPUCORE}${BOLD}${DGN}CPU Cores: ${BGN}${CT_CPU}${CL}"
-echo -e "${RAMSIZE}${BOLD}${DGN}RAM Size: ${BGN}${CT_RAM} MiB${CL}"
-echo -e "${BRIDGE_ICON}${BOLD}${DGN}Bridge: ${BGN}${CT_BRIDGE}${CL}"
-echo -e "${NETWORK}${BOLD}${DGN}IPv4: ${BGN}${CT_IP_DISPLAY}${CL}"
-echo -e "${TAB}${BOLD}${DGN}Isolation: ${BGN}${CT_PRIVILEGE_DISPLAY}${CL}"
+if [[ "$SETTINGS_CHOICE" == "2" ]]; then
+  gp_print_build_readout "Advanced"
+else
+  gp_print_build_readout "Default"
+fi
 echo ""
 read -r -p "  Continue with these settings? [y/n] (default: y): " confirm
 confirm=${confirm:-y}
@@ -614,8 +955,10 @@ fi
 if [[ "$DRY_RUN" == "true" ]]; then
   echo ""
   echo -e "${TAB}${BOLD}Dry run complete. No containers, files, services, or mounts were changed.${CL}"
-  echo -e "${TAB}  Planned app path: ${var_app_dir}"
-  echo -e "${TAB}  Planned service user: ${var_app_user}"
+  printf '%s' "${TAB}  Planned app path: "
+  printf '%s\n' "${var_app_dir}"
+  printf '%s' "${TAB}  Planned service user: "
+  printf '%s\n' "${var_app_user}"
   echo -e "${TAB}  Planned isolation: ${CT_PRIVILEGE_DISPLAY}"
   exit 0
 fi
@@ -628,8 +971,18 @@ ensure_ct_id_available "$CT_ID"
 # ─── Create Container ──────────────────────────────────────────────────────
 
 header_info
-echo -e "${INFO}${YW}Using template: ${var_os_template}${CL}"
-echo -e "${INFO}${YW}Using storage: ${var_rootfs_storage}:${CT_DISK}${CL}"
+gp_os_label="$var_os_template"
+case "$var_os_template" in
+  *debian-13*) gp_os_label="debian 13" ;;
+  *debian-12*) gp_os_label="debian 12" ;;
+esac
+if [[ "$SETTINGS_CHOICE" == "2" ]]; then
+  gp_print_build_readout "Advanced" "$gp_os_label" "$var_rootfs_storage"
+else
+  gp_print_build_readout "Default" "$gp_os_label" "$var_rootfs_storage"
+fi
+readout_creating "a Guest Portal LXC"
+gp_print_validation_lines
 echo ""
 msg_info "Creating LXC container ${CT_ID}"
 run_pct_create "$CT_ID" "$var_os_template" \
@@ -723,6 +1076,7 @@ admin_choice=${admin_choice:-1}
 
 ADMIN_USER=""
 ADMIN_HASH=""
+ADMIN_PASS=""
 
 if [[ "$admin_choice" == "1" ]]; then
   read -r -p "  Admin username (default: admin): " ADMIN_USER
@@ -735,23 +1089,41 @@ if [[ "$admin_choice" == "1" ]]; then
   fi
 
   while true; do
+    gp_xtrace_off
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
     echo
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
+      unset ADMIN_PASS_CONFIRM
       break
     fi
+    unset ADMIN_PASS ADMIN_PASS_CONFIRM
+    gp_xtrace_restore
     echo -e "${TAB}${RD}Passwords do not match. Try again.${CL}"
   done
 
   msg_info "Hashing admin password"
-  ADMIN_PASS_B64=$(printf '%s' "$ADMIN_PASS" | base64 -w0)
-  ADMIN_HASH=$(pct exec "$CT_ID" -- bash -c "
-    export PASS_B64=$ADMIN_PASS_B64
-    node -e 'require(\"bcrypt\").hash(Buffer.from(process.env.PASS_B64,\"base64\").toString(),10).then(console.log)'
-  ")
+  # Pass the password on stdin. Do not put it on the pct exec argument list.
+  # The remote script is single-quoted so the container expands its own variables.
+  # shellcheck disable=SC2016
+  ADMIN_HASH=$(printf '%s' "$ADMIN_PASS" | pct exec "$CT_ID" -- bash -c '
+    umask 077
+    tmp="$(mktemp /root/gp-admin.XXXXXX)"
+    trap '\''rm -f "$tmp"'\'' EXIT
+    cat > "$tmp"
+    node -e "require(\"bcrypt\").hash(require(\"fs\").readFileSync(process.argv[1],\"utf8\"),10).then(console.log)" "$tmp"
+    rc=$?
+    rm -f "$tmp"
+    trap - EXIT
+    exit "$rc"
+  ')
   msg_ok "Admin credentials configured (${ADMIN_USER})"
+  readout_setting "" "Admin password" "$(readout_mask_secret "${ADMIN_PASS:-}")"
+  unset ADMIN_PASS
+  gp_xtrace_restore
+else
+  readout_setting "" "Admin password" "$(readout_mask_secret "")"
 fi
 
 # ─── Write Config Files ────────────────────────────────────────────────────
@@ -840,7 +1212,9 @@ msg_ok "Systemd service enabled and started"
 header_info
 echo -e "${TAB}${BOLD}Photo Upload Storage${CL}"
 echo ""
-echo -e "${INFO}${YW}By default, photos are stored locally at ${var_app_dir}/uploads/${CL}"
+printf '%b' "${INFO}${YW}By default, photos are stored locally at "
+printf '%s' "${var_app_dir}"
+printf '%b\n' "/uploads/${CL}"
 echo -e "${TAB}  For unprivileged LXCs, prefer mounting NAS storage on the Proxmox host"
 echo -e "${TAB}  and bind-mounting it into the container, then choose option 3."
 echo ""
@@ -903,29 +1277,46 @@ case "$storage_choice" in
     read -r -p "  SMB server (e.g. 192.168.1.50): " nas_ip
     read -r -p "  SMB share name (e.g. guest-photos): " smb_share
     read -r -p "  SMB username: " smb_user
+    gp_xtrace_off
     read -r -sp "  SMB password: " smb_pass
     echo
+    readout_setting "" "SMB password" "$(readout_mask_secret "${smb_pass:-}")"
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     msg_info "Installing CIFS client and mounting share"
-    SMB_USER_B64=$(printf '%s' "$smb_user" | base64 -w0)
-    SMB_PASS_B64=$(printf '%s' "$smb_pass" | base64 -w0)
-
-    pct exec "$CT_ID" -- bash -c "
-      apt-get install -y cifs-utils >/dev/null 2>&1 &&
-      mkdir -p '${nas_mount}' &&
-      export SMB_U_B64=$SMB_USER_B64 SMB_P_B64=$SMB_PASS_B64
-      node -e '
-        var fs = require(\"fs\");
-        var u = Buffer.from(process.env.SMB_U_B64, \"base64\").toString();
-        var p = Buffer.from(process.env.SMB_P_B64, \"base64\").toString();
-        fs.writeFileSync(\"/etc/guest-portal/.smbcredentials\", \"username=\" + u + \"\npassword=\" + p + \"\n\", { mode: 0o600 });
-      ' &&
-      mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec &&
-      mkdir -p '${nas_mount}/backgrounds' &&
-      echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab
+    # Username and password travel on stdin, not on the pct exec argument list.
+    printf '%s\n%s\n' "$smb_user" "$smb_pass" | pct exec "$CT_ID" -- bash -c "
+      IFS= read -r smb_u || exit 1
+      IFS= read -r smb_p || exit 1
+      umask 077
+      tmp=\"\$(mktemp /root/gp-smb.XXXXXX)\"
+      trap 'rm -f \"\$tmp\"' EXIT
+      printf 'username=%s\npassword=%s\n' \"\$smb_u\" \"\$smb_p\" > \"\$tmp\"
+      unset smb_u smb_p
+      rc=0
+      apt-get install -y cifs-utils >/dev/null 2>&1 </dev/null || rc=\$?
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mkdir -p '${nas_mount}' || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        install -o root -g root -m 0600 \"\$tmp\" /etc/guest-portal/.smbcredentials || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        mkdir -p '${nas_mount}/backgrounds' || rc=\$?
+      fi
+      if [[ \"\$rc\" -eq 0 ]]; then
+        echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab || rc=\$?
+      fi
+      rm -f \"\$tmp\"
+      trap - EXIT
+      exit \"\$rc\"
     "
+    unset smb_pass
+    gp_xtrace_restore
 
     if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
       msg_ok "SMB share mounted at ${nas_mount}"
@@ -985,7 +1376,9 @@ fi
 header_info
 echo -e "${TAB}${BOLD}Reverse Proxy / HTTPS${CL}"
 echo ""
-echo -e "${GATEWAY}${DGN}Guest Portal backend: ${BGN}http://${NODEJS_IP}:3000${CL}"
+printf '%b' "${GATEWAY}${DGN}Guest Portal backend: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000${CL}"
 echo ""
 echo -e "${TAB}  1)  Nginx Proxy Manager (existing instance)"
 echo -e "${TAB}      ${DGN}Prints step-by-step NPM dashboard config${CL}"
@@ -1009,7 +1402,9 @@ case "$proxy_choice" in
     echo -e "${TAB}  ${BOLD}Details tab:${CL}"
     echo -e "${TAB}    Domain Names:       guestportal.yourdomain.com"
     echo -e "${TAB}    Scheme:             http"
-    echo -e "${TAB}    Forward Hostname:   ${GN}${NODEJS_IP}${CL}"
+    printf '%b' "${TAB}    Forward Hostname:   ${GN}"
+    printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+    printf '%b\n' "${CL}"
     echo -e "${TAB}    Forward Port:       ${GN}3000${CL}"
     echo -e "${TAB}    [x] Block Common Exploits"
     echo -e "${TAB}    [x] Websockets Support"
@@ -1119,17 +1514,24 @@ systemctl restart nginx
 
     echo ""
     echo -e "${INFO}${YW}Install certbot for HTTPS:${CL}"
-    echo -e "${TAB}  pct exec ${nginx_id} -- bash -c 'apt install -y certbot python3-certbot-nginx'"
-    echo -e "${TAB}  pct exec ${nginx_id} -- certbot --nginx -d guestportal.yourdomain.com"
+    printf '%s' "${TAB}  pct exec "
+    printf '%s' "${nginx_id}"
+    printf '%s\n' " -- bash -c 'apt install -y certbot python3-certbot-nginx'"
+    printf '%s' "${TAB}  pct exec "
+    printf '%s' "${nginx_id}"
+    printf '%s\n' " -- certbot --nginx -d guestportal.yourdomain.com"
     echo ""
     ;;
   3)
     echo ""
     echo -e "${CM}${GN}Skipping reverse proxy setup${CL}"
     echo ""
-    echo -e "${INFO}${YW}Point your reverse proxy to: ${GN}http://${NODEJS_IP}:3000${CL}"
+    printf '%b' "${INFO}${YW}Point your reverse proxy to: ${GN}http://"
+    printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+    printf '%b\n' ":3000${CL}"
     echo -e "${TAB}  See PROXY.md and the example nginx config in the repo at:"
-    echo -e "${TAB}  ${var_app_dir}/nginx/guestportal.conf"
+    printf '%s' "${TAB}  "
+    printf '%s\n' "${var_app_dir}/nginx/guestportal.conf"
     echo ""
     ;;
   *)
@@ -1140,29 +1542,50 @@ esac
 # ─── Setup Complete ────────────────────────────────────────────────────────
 
 header_info
-echo -e "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
+printf '%b\n' "${CREATING}${GN}${BOLD}Guest Portal setup has been completed successfully!${CL}"
 echo ""
-echo -e "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}${CT_ID}${CL}  (${CT_HOSTNAME})"
-echo -e "${GATEWAY}${BOLD}${DGN}Backend: ${BGN}http://${NODEJS_IP}:3000${CL}"
-echo -e "${PROXY}${BOLD}${DGN}Admin Panel: ${BGN}http://${NODEJS_IP}:3000/admin.html${CL}"
+printf '%b' "${CONTAINERID}${BOLD}${DGN}Container ID: ${BGN}"
+printf '%s' "${CT_ID}"
+printf '%b' "${CL}  ("
+printf '%s' "$(readout_sanitize "${CT_HOSTNAME}")"
+printf '%s\n' ")"
+printf '%b' "${GATEWAY}${BOLD}${DGN}Backend: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000${CL}"
+printf '%b' "${PROXY}${BOLD}${DGN}Admin Panel: ${BGN}http://"
+printf '%s' "$(readout_sanitize "${NODEJS_IP}")"
+printf '%b\n' ":3000/admin.html${CL}"
 echo ""
 echo -e "${TAB}${BOLD}Key Paths (inside container):${CL}"
-echo -e "${TAB}  Application:   ${var_app_dir}/"
+printf '%s' "${TAB}  Application:   "
+printf '%s\n' "${var_app_dir}/"
 echo -e "${TAB}  Config:        /etc/guest-portal/config.json"
 echo -e "${TAB}  Data:          /etc/guest-portal/storage.json"
 echo -e "${TAB}  Service:       systemctl status guest-portal"
 echo ""
 echo -e "${TAB}${BOLD}Useful Commands:${CL}"
-echo -e "${TAB}  ${DGN}pct enter ${CT_ID}${CL}                    Enter the container"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- systemctl status guest-portal${CL}"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- journalctl -u guest-portal -f${CL}"
+printf '%b' "${TAB}  ${DGN}pct enter "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL}                    Enter the container"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- systemctl status guest-portal"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- journalctl -u guest-portal -f"
 echo -e "${TAB}  ${DGN}bash -c \"\$(curl -fsSL .../install.sh)\"${CL}  Install/update without git on host"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- updateguest${CL}         Update app from inside container"
-echo -e "${TAB}  ${DGN}pct exec ${CT_ID} -- updateguest --dry-run${CL} Preview update steps"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- updateguest"
+printf '%b' "${TAB}  ${DGN}pct exec "
+printf '%s' "${CT_ID}"
+printf '%b\n' "${CL} -- updateguest --dry-run"
 echo ""
 if [[ -z "$ADMIN_HASH" || "$ADMIN_HASH" == *"placeholder"* ]]; then
   echo -e "${INFO}${YW}Visit /admin.html to create your admin account on first login.${CL}"
 else
-  echo -e "${CM}${GN}Admin credentials are configured. Log in at /admin.html as ${BOLD}${ADMIN_USER}${CL}"
+  printf '%b' "${CM}${GN}Admin credentials are configured. Log in at /admin.html as ${BOLD}"
+  printf '%s' "${ADMIN_USER}"
+  printf '%b\n' "${CL}"
 fi
 echo ""

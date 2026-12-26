@@ -49,6 +49,7 @@ Track high-level items in [ROADMAP.md](ROADMAP.md) under **Sprint queue**.
 
 ### Lint / test / build
 - No linter is configured. `npm test` runs the Node scripts in `scripts/test-*.js`. GitHub Actions (`.github/workflows/ci.yml`) runs those tests, shellcheck, and `test-suite.sh` on pull requests and on pushes to `main`.
+- `bash scripts/test-readout.sh` checks the LXC build readout helper with placeholder values and secret masking. `setup.sh` sources `scripts/lib/readout.sh`.
 - `bash test-suite.sh` is an HTTP integration suite that runs against an already-running server on port 3000. CI starts that server and creates a throwaway admin account in the job.
 - Admin mutation tests require credentials:
   ```bash

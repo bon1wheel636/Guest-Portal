@@ -6,6 +6,31 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+---
+
+## [1.4.3] - 2026-12-26
+
+Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct create` flags, and prints a standard LXC build readout.
+
+### Changed
+- `scripts/lib/readout.sh` is the shared LXC build readout helper. `setup.sh` prints a Guest Portal figlet banner, the Default, Advanced, or Update mode line, PVE version and kernel, engine and scripts commit SHAs, one line per chosen setting, validated storage/template/defaults lines, and hourglass in-progress steps. The banner art is built into the helper. An inherited `READOUT_BANNER_ART` is ignored.
+- `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
+- Secrets are never written by the readout. The first summary shows the admin password as `pending`. After that prompt, the admin password and SMB password are shown only as `set` or `not set`.
+- `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from `https://raw.githubusercontent.com`, and it refuses to run setup.sh if a SHA-256 is missing or does not match. Hash checks use `/usr/bin/sha256sum` and a bash comparison, with `PATH` set to `/usr/sbin:/usr/bin:/sbin:/bin` and `umask 077`. The files are hashed again immediately before `setup.sh` runs. `GUEST_PORTAL_RAW_BASE` is accepted only when `GUEST_PORTAL_INSTALL_TEST=1` and the URL is `https://raw.githubusercontent.com`. `--branch` and that override cannot be used together.
+- `setup.sh` loads that helper only from the real directory that holds the script. It resolves the path with `readlink -f`, requires the helper to stay under that directory, rejects a symlink in `scripts`, `scripts/lib`, or `readout.sh`, and refuses a helper or parent directory that is group- or other-writable or not owned by root or the script owner. A git checkout is hashed against `MANIFEST.md` before the helper is sourced, and hashed again immediately before `source`. It clears `gp_readout_lib` before that lookup and does not source a helper from the caller's working directory, `/dev/fd`, a pipe, or an inherited `gp_readout_lib`. A lone piped `setup.sh` stops and tells the user to use `install.sh` or a git checkout. The `v1.4.0` bootstrap pin does not contain the helper, so it is not downloaded from that ref.
+- Run the installer from a clean root shell. At startup, `install.sh` and `setup.sh` re-exec with a minimal environment, unset `BASH_ENV` and `ENV`, and drop imported functions so `source` and `command` cannot be replaced. The re-exec keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when the value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`, and has no control characters. A value containing `$` or `;` is dropped.
+- Readout lines strip C0 controls and DEL from printed values, and strip UTF-8 C1 sequences. Valid multibyte characters such as À stay intact. Git SHA lookup ignores `GIT_DIR` and `GIT_WORK_TREE`.
+- The admin password and SMB password are passed to `pct exec` on stdin, then unset. Secret reads, the password compare, hashing, and masking keep `bash -x` off until the secret is unset. The SMB temp file is removed even when the mount step fails.
+- Completion lines print the hostname, container address, and admin username with `printf '%s'`, so a typed `\033` is not turned into an escape.
+- Upgrade notes: if the reduced environment drops a needed variable, rerun from a clean root shell and set proxy variables again. If the helper re-hash fails, restore `scripts/lib/readout.sh` to match `MANIFEST.md`. If the helper path is group-writable, run `chmod go-w` on `scripts`, `scripts/lib`, and `scripts/lib/readout.sh`. If `MANIFEST.md` does not match the checkout, restore the files from the same commit.
+- Unused summary icons and the unused `msg_info` and `msg_ok` stubs are removed from `setup.sh`. The readout replaces those message helpers before any install step runs.
+- The Local settings/defaults line checks whether `/var/lib/guest-portal/settings.local` exists as a regular file.
+- Runtime values still come from the installer prompts. DHCP stays the default, with optional static addressing. The untracked `settings.local` file is unchanged. README samples use placeholders only (`example.com`, RFC 5737 addresses, `<ctid>`).
+
+---
+
+## [1.4.2] - 2026-12-26
+
 ### Added
 - GitHub Actions CI on pull requests and pushes to `main` (`.github/workflows/ci.yml`). The `node` job runs `npm test` on Node.js 20. The `shell` job runs shellcheck. The `integration` job runs `test-suite.sh` against a server started in the job with a throwaway admin account. The workflow grants `contents: read` and does not use secrets.
 - GitHub Actions in that workflow are pinned to full commit SHAs, with the version tag as a trailing comment. The shell job also runs shellcheck on `scripts/motd/guest-portal-motd` and `scripts/motd/guest-portal-profile.sh`.
