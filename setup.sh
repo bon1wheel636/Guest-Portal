@@ -210,14 +210,16 @@ resolve_script_dir() {
 # contain this file, and unverified remote code must not be sourced.
 # A piped or process-substituted setup.sh must use install.sh instead.
 gp_load_readout() {
-  local script_dir="" candidate=""
+  local script_dir="" candidate="" gp_readout_lib=""
+  # Ignore an inherited gp_readout_lib. Only the helper next to this
+  # script may be sourced.
   if script_dir="$(resolve_script_dir)"; then
     candidate="${script_dir}/scripts/lib/readout.sh"
     if [[ -f "$candidate" && ! -L "$candidate" ]]; then
       gp_readout_lib="$candidate"
     fi
   fi
-  if [[ -z "${gp_readout_lib:-}" ]]; then
+  if [[ -z "$gp_readout_lib" ]]; then
     msg_error "Missing scripts/lib/readout.sh next to setup.sh. Use install.sh or a git checkout."
     exit 1
   fi

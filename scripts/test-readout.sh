@@ -317,7 +317,39 @@ if [[ "$procsub_out" != *"Use install.sh or a git checkout"* ]]; then
   note "FAIL process-substituted setup.sh did not tell the user to use install.sh or a git checkout"
   fail=1
 fi
-rm -rf "$plant"
+
+# An exported gp_readout_lib must not bypass the helper check.
+lone_dir="$(mktemp -d)"
+cp "$setup" "${lone_dir}/setup.sh"
+exported_helper="${plant}/scripts/lib/readout.sh"
+check_exported_helper() {
+  local label="$1"
+  local out="$2"
+  if [[ "$out" == *"PLANTED_READOUT_HELPER"* ]]; then
+    note "FAIL ${label} sourced an exported gp_readout_lib helper"
+    fail=1
+  fi
+  if [[ "$out" != *"Use install.sh or a git checkout"* ]]; then
+    note "FAIL ${label} did not refuse an exported gp_readout_lib"
+    fail=1
+  fi
+}
+piped_export_out=""
+if ! piped_export_out="$(cd "$plant" && gp_readout_lib="$exported_helper" TERM=xterm bash -s -- --plain < "$setup" 2>&1)"; then
+  :
+fi
+check_exported_helper "piped setup.sh" "$piped_export_out"
+procsub_export_out=""
+if ! procsub_export_out="$(cd "$plant" && gp_readout_lib="$exported_helper" TERM=xterm bash <(cat "$setup") --plain 2>&1)"; then
+  :
+fi
+check_exported_helper "process-substituted setup.sh" "$procsub_export_out"
+lone_export_out=""
+if ! lone_export_out="$(cd "$plant" && gp_readout_lib="$exported_helper" TERM=xterm bash "${lone_dir}/setup.sh" --plain 2>&1)"; then
+  :
+fi
+check_exported_helper "lone setup.sh" "$lone_export_out"
+rm -rf "$plant" "$lone_dir"
 
 # Password and settings readout states.
 assert_contains "$plain_out" "Admin password: pending" "demo password is pending before the prompt"

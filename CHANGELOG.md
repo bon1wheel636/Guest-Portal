@@ -143,7 +143,7 @@ Patch release. The Proxmox installer keeps the same prompts, defaults, and `pct 
 - `--plain` and `NO_COLOR` print the same readout with no emoji and no colour, for logs.
 - Secrets are never written by the readout. The first summary shows the admin password as `pending`. After that prompt, the admin password and SMB password are shown only as `set` or `not set`.
 - `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it refuses to run setup.sh if a SHA-256 is missing or does not match.
-- `setup.sh` loads that helper only from the real directory that holds the script (`BASH_SOURCE` and `readlink -f`). It does not source a helper from the caller's working directory, `/dev/fd`, or a pipe, and a lone piped `setup.sh` stops and tells the user to use `install.sh` or a git checkout. The `v1.4.0` bootstrap pin does not contain the helper, so it is not downloaded from that ref.
+- `setup.sh` loads that helper only from the real directory that holds the script (`BASH_SOURCE` and `readlink -f`). It does not source a helper from the caller's working directory, `/dev/fd`, a pipe, or an inherited `gp_readout_lib`, and a lone piped `setup.sh` stops and tells the user to use `install.sh` or a git checkout. The `v1.4.0` bootstrap pin does not contain the helper, so it is not downloaded from that ref.
 - The Local settings/defaults line checks whether `/var/lib/guest-portal/settings.local` exists as a regular file.
 - Runtime values still come from the installer prompts. DHCP stays the default, with optional static addressing. The untracked `settings.local` file is unchanged. README samples use placeholders only (`example.com`, RFC 5737 addresses, `<ctid>`).
 
