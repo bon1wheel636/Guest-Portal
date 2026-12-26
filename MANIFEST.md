@@ -14,5 +14,5 @@ Files the admin command installs or reads for version 1.5.0. Sizes are bytes. SH
 | `setup.sh` | 52161 | `6aac91cb957105a6fb97e97f500c8b2eafcc8e6b8259d1bc93fe96add523956e` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
 | `README.md` | 19875 | `330229530fa03e7f216766fea6d13cd2889a1001248d2a9066dee3bdbe0e7a8e` |
-| `CHANGELOG.md` | 40412 | `0bf97531145337b11a26d2fb156ef3137728e77f2e002cc441e0e727c8afb749` |
+| `CHANGELOG.md` | 40477 | `ca1470b6bbb394ae073b37ac677972354bde46b7ea0d4edae38cf8955b54f7c9` |
 | `DEPLOY.md` | 18913 | `d779d6816d3c29d9d381d68ec9e5483a1d4bbe0432c68da306d6e3de7e4077f3` |
