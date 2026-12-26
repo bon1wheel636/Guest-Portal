@@ -1610,8 +1610,13 @@ gp_configure_trusted_proxy() {
   log "A reverse proxy on another host must be listed in trustedProxy so the client IP and HTTPS detection work."
   log "Enter the proxy IP or CIDR. Separate more than one with commas. Leave empty or type skip to keep loopback-only."
   local answer=""
+  local tries=0
   while true; do
-    read -r -p "trustedProxy: " answer || answer=""
+    if ! read -r -p "trustedProxy: " answer; then
+      log "No proxy address was entered. Leaving trustedProxy loopback-only."
+      gp_warn_trusted_proxy_loopback
+      return 0
+    fi
     if [[ -z "${answer// }" || "${answer,,}" == "skip" ]]; then
       gp_warn_trusted_proxy_loopback
       return 0
@@ -1619,6 +1624,12 @@ gp_configure_trusted_proxy() {
     if normalized="$(gp_normalize_trusted_proxy "$answer")"; then
       gp_save_trusted_proxy "$normalized"
       log "Saved trustedProxy ${normalized}. Restart guest-portal if this update does not restart it."
+      return 0
+    fi
+    tries=$((tries + 1))
+    if [[ "$tries" -ge 5 ]]; then
+      log "That value was refused too many times. Leaving trustedProxy loopback-only."
+      gp_warn_trusted_proxy_loopback
       return 0
     fi
     log "That value was refused. Use an IPv4 or IPv6 address or CIDR, not a catch-all."

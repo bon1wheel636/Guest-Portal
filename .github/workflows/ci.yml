@@ -25,18 +25,24 @@ jobs:
 
   shell:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
       - name: Run shellcheck
-        run: shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/lib/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
+        run: timeout 120 shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/lib/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
       - name: NAS quoting and control-character checks
-        run: bash scripts/test-nas-quoting.sh
+        run: timeout 60 bash scripts/test-nas-quoting.sh
       - name: trustedProxy upgrade checks
-        run: bash scripts/test-trusted-proxy.sh
+        run: timeout 90 bash scripts/test-trusted-proxy.sh
       - name: Run readout tests
-        run: bash scripts/test-readout.sh
+        run: timeout 180 bash scripts/test-readout.sh
 
   integration:
     runs-on: ubuntu-24.04

@@ -1538,9 +1538,14 @@ gp_prompt_trusted_proxy() {
     gp_warn_setup_proxy_skip
     return 1
   fi
+  local tries=0
   while true; do
     if [[ -z "${answer// }" ]]; then
-      read -r -p "  Reverse proxy IP or CIDR (example 192.0.2.8, blank or skip to leave loopback): " answer || answer=""
+      if ! read -r -p "  Reverse proxy IP or CIDR (example 192.0.2.8, blank or skip to leave loopback): " answer; then
+        echo -e "${INFO}${YW}No proxy address was entered. listenHost and trustedProxy were left unchanged.${CL}" >&2
+        gp_warn_setup_proxy_skip
+        return 2
+      fi
     fi
     if [[ -z "${answer// }" || "${answer,,}" == "skip" ]]; then
       gp_warn_setup_proxy_skip
@@ -1549,6 +1554,12 @@ gp_prompt_trusted_proxy() {
     if normalized=$(gp_validate_setup_proxy "$answer"); then
       printf '%s' "$normalized"
       return 0
+    fi
+    tries=$((tries + 1))
+    if [[ "$tries" -ge 5 ]]; then
+      echo -e "${INFO}${YW}That proxy address was refused too many times. listenHost and trustedProxy were left unchanged.${CL}" >&2
+      gp_warn_setup_proxy_skip
+      return 2
     fi
     echo -e "${INFO}${YW}That proxy address was refused. Use an IPv4 or IPv6 address or CIDR, not a catch-all.${CL}" >&2
     answer=""
