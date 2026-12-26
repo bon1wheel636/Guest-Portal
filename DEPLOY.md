@@ -13,30 +13,47 @@ Choose one of the install paths below. **Git is not required on the Proxmox host
 Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. The preferred form downloads the file, then starts it with a clean environment:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
 ```
 
-The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it:
+`env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms before `install.sh` starts. On a proxy-only host, download `install.sh` from the `v1.5.0` tag and run it with those variables set:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+HTTPS_PROXY=http://192.0.2.8:8080 HTTP_PROXY=http://192.0.2.8:8080 NO_PROXY=localhost,127.0.0.1 bash install.sh
+```
+
+The one-liner still works, but it inherits `BASH_ENV` from the current shell before `install.sh` can clear it. Prefer the download-then-`env -i bash` form above.
+
+Download the tagged installer, check its SHA-256, then run it. `install.sh` downloads the pinned `Guest-Portal-v1.5.0.tar.gz` release asset, checks that tarball SHA-256, and only then extracts and runs `setup.sh`.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "<sha256>  install.sh" | sha256sum -c -
+bash install.sh
 ```
 
 Preview the plan without making changes:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
+bash install.sh --dry-run
 ```
+
+`env -i bash` clears the proxy variables. On a proxy-only host, run `bash install.sh --dry-run` with `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` set.
 
 Update an existing container from the host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+bash install.sh --update <ctid>
 ```
 
-`install.sh` and `setup.sh` keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+`env -i bash` clears the proxy variables. On a proxy-only host, run `bash install.sh --update <ctid>` with `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` set.
 
-Upgrade notes, if a checkout fails after this installer lands on main:
+`install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`. A value that fails that check is dropped with a warning. `env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms, so a proxy-only host should download `install.sh` from the `v1.5.0` tag and run `bash install.sh` with the proxy variables set.
+
+Upgrade notes, if a checkout fails after this installer is published:
 
 - Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
 - Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.
@@ -45,7 +62,7 @@ Upgrade notes, if a checkout fails after this installer lands on main:
 
 The same install commands, proxy note, and upgrade notes are in the [README Proxmox setup section](README.md#proxmox-production-no-git-on-host).
 
-Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from the same ref, and it stops if a SHA-256 is missing or does not match. A lone `setup.sh` needs that helper next to the script; it does not load one from the current directory. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
+Host requirements: `curl`, `bash`, and Proxmox `pct`. Git stays inside the container. The bootstrap downloads the pinned release tarball and stops if the SHA-256 is missing or does not match. It then runs the extracted `setup.sh` with stdin closed. A lone `setup.sh` needs `scripts/lib/readout.sh` next to the script; it does not load one from the current directory. The installer prints the LXC build readout; `--plain` or `NO_COLOR` keeps that readout log-safe.
 
 ### Path B — Manual LXC, then setup inside the container
 
@@ -75,13 +92,15 @@ pct enter <ctid>
 3. Run the in-container installer (installs `git`, clones the app, configures systemd):
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/scripts/setup-container.sh
+echo "c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa  setup-container.sh" | sha256sum -c -
+bash setup-container.sh
 ```
 
 Preview only:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)" -- --dry-run
+bash setup-container.sh --dry-run
 ```
 
 Refresh an existing in-container install from the portal console:
@@ -95,7 +114,7 @@ updateguest update -y
 or:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)" -- --update
+bash setup-container.sh --update
 ```
 
 Path B does **not** create a separate NGINX LXC. Point Nginx Proxy Manager or your own reverse proxy at the container IP on port `3000`. See [PROXY.md](PROXY.md).
@@ -223,8 +242,13 @@ If that command prints an error, fix that issue before rerunning the installer.
 Use the remote installer with `--update`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "<sha256>  install.sh" | sha256sum -c -
+bash install.sh --update <ctid>
 ```
+
+`env -i bash` clears `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`. On a proxy-only host, download `install.sh` from the `v1.5.0` tag and run `bash install.sh --update <ctid>` with those variables set.
 
 Or, if you have a git checkout on the host:
 
@@ -374,6 +398,7 @@ See [BACKUP.md](BACKUP.md) for config backup, restore, and NAS permission checks
 - [ ] Verify `systemctl status guest-portal` shows active
 - [ ] Confirm service restarts after `systemctl restart guest-portal`
 - [ ] Run remote installer dry-run: download `install.sh`, then `env -i bash /root/guest-portal-install.sh --dry-run`
+- [ ] Download the tagged `install.sh`, check its SHA-256, then run `bash install.sh --dry-run`
 - [ ] Use `bash setup.sh --update <ctid>` for existing installs and confirm prompts before changes
 - [ ] Run `updateguest update --dry-run` inside the LXC, then `updateguest update -y` for routine code updates
 

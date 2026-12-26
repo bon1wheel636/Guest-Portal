@@ -29,6 +29,36 @@ msg_info() { echo -ne "${TAB}⏳${TAB}${YW}${1}...${CL}"; }
 msg_ok() { echo -e "\r${CM}${GN}${1}${CL}"; }
 msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 
+# Same NAS checks as setup.sh. Values are written to fstab and passed to shells.
+nas_value_is_safe() {
+  local value="$1"
+  [[ -n "$value" ]] || return 1
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    return 1
+  fi
+  if [[ "$value" == *[[:space:]]* || "$value" == *'#'* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+require_safe_nas_value() {
+  local label="$1"
+  local value="$2"
+  if ! nas_value_is_safe "$value"; then
+    msg_error "${label} contains a space, newline, control character, or fstab metacharacter."
+    return 1
+  fi
+}
+
+smb_password_is_safe() {
+  local value="$1"
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
+    return 1
+  fi
+  return 0
+}
+
 DRY_RUN=false
 UPDATE_MODE=false
 var_repo="https://github.com/bon1wheel636/guest-portal.git"
@@ -443,20 +473,26 @@ fi
 
 case "$storage_choice" in
   1)
-    read -r -p "  NFS server (e.g. 192.168.1.50): " nas_ip
+    read -r -p "  NFS server (e.g. 192.0.2.50): " nas_ip
     read -r -p "  NFS export path (e.g. /volume1/guest-photos): " nas_export
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
+    if ! require_safe_nas_value "NFS server" "$nas_ip" \
+      || ! require_safe_nas_value "NFS export path" "$nas_export" \
+      || ! require_safe_nas_value "Mount point" "$nas_mount"; then
+      msg_error "NFS values were not written."
+    else
     msg_info "Installing NFS client and mounting share"
     apt-get install -y nfs-common >/dev/null 2>&1
     mkdir -p "${nas_mount}"
     mount -t nfs -o nosuid,nodev,noexec "${nas_ip}:${nas_export}" "${nas_mount}"
     mkdir -p "${nas_mount}/backgrounds"
     chown -R "${var_app_user}:${var_app_group}" "${nas_mount}" 2>/dev/null || true
-    echo "${nas_ip}:${nas_export} ${nas_mount} nfs defaults,_netdev,nosuid,nodev,noexec 0 0" >> /etc/fstab
+    printf '%s:%s %s nfs defaults,_netdev,nosuid,nodev,noexec 0 0\n' "$nas_ip" "$nas_export" "$nas_mount" >> /etc/fstab
 
-    if mountpoint -q "${nas_mount}" && su -s /bin/sh -c "test -w \"${nas_mount}\"" "${var_app_user}"; then
+    # shellcheck disable=SC2016
+    if mountpoint -q "${nas_mount}" && su -s /bin/sh -c 'test -w "$1"' "${var_app_user}" unused "${nas_mount}"; then
       MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
       export MOUNT_B64
       node -e 'var fs=require("fs");var c=JSON.parse(fs.readFileSync("/etc/guest-portal/config.json","utf8"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,"base64").toString();fs.writeFileSync("/etc/guest-portal/config.json",JSON.stringify(c,null,2))'
@@ -466,9 +502,10 @@ case "$storage_choice" in
     else
       msg_error "NFS mount failed or is not writable by ${var_app_user}."
     fi
+    fi
     ;;
   2)
-    read -r -p "  SMB server (e.g. 192.168.1.50): " nas_ip
+    read -r -p "  SMB server (e.g. 192.0.2.50): " nas_ip
     read -r -p "  SMB share name (e.g. guest-photos): " nas_share
     read -r -p "  SMB username: " nas_user
     read -r -sp "  SMB password: " nas_pass
@@ -476,17 +513,35 @@ case "$storage_choice" in
     read -r -p "  Mount point (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
+    if ! require_safe_nas_value "SMB server" "$nas_ip" \
+      || ! require_safe_nas_value "SMB share name" "$nas_share" \
+      || ! require_safe_nas_value "SMB username" "$nas_user" \
+      || ! require_safe_nas_value "Mount point" "$nas_mount"; then
+      msg_error "SMB values were not written."
+    elif ! smb_password_is_safe "$nas_pass"; then
+      msg_error "SMB password contains a newline or other control character."
+    else
     msg_info "Installing SMB client and mounting share"
     apt-get install -y cifs-utils >/dev/null 2>&1
     mkdir -p /etc/guest-portal
-    printf '%s\n' "username=${nas_user}" "password=${nas_pass}" > /etc/guest-portal/.smbcredentials
-    chmod 600 /etc/guest-portal/.smbcredentials
+    umask 077
+    install -m 600 /dev/null /etc/guest-portal/.smbcredentials
+    SMB_USER_B64=$(printf '%s' "$nas_user" | base64 -w0)
+    SMB_PASS_B64=$(printf '%s' "$nas_pass" | base64 -w0)
+    SMB_USER_B64="$SMB_USER_B64" SMB_PASS_B64="$SMB_PASS_B64" node -e '
+      var fs = require("fs");
+      var u = Buffer.from(process.env.SMB_USER_B64, "base64").toString();
+      var p = Buffer.from(process.env.SMB_PASS_B64, "base64").toString();
+      fs.writeFileSync("/etc/guest-portal/.smbcredentials", "username=" + u + "\npassword=" + p + "\n", { mode: 0o600 });
+    '
     mkdir -p "${nas_mount}"
-    mount -t cifs "//${nas_ip}/${nas_share}" "${nas_mount}" -o credentials=/etc/guest-portal/.smbcredentials,uid="$(id -u ${var_app_user})",gid="$(id -g ${var_app_user})",file_mode=0660,dir_mode=0770,nosuid,nodev,noexec
+    mount -t cifs "//${nas_ip}/${nas_share}" "${nas_mount}" -o credentials=/etc/guest-portal/.smbcredentials,uid="$(id -u "${var_app_user}")",gid="$(id -g "${var_app_user}")",file_mode=0660,dir_mode=0770,nosuid,nodev,noexec
     mkdir -p "${nas_mount}/backgrounds"
-    echo "//${nas_ip}/${nas_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=$(id -u ${var_app_user}),gid=$(id -g ${var_app_user}),file_mode=0660,dir_mode=0770,_netdev,nosuid,nodev,noexec 0 0" >> /etc/fstab
+    printf '//%s/%s %s cifs credentials=/etc/guest-portal/.smbcredentials,uid=%s,gid=%s,file_mode=0660,dir_mode=0770,_netdev,nosuid,nodev,noexec 0 0\n' \
+      "$nas_ip" "$nas_share" "$nas_mount" "$(id -u "${var_app_user}")" "$(id -g "${var_app_user}")" >> /etc/fstab
 
-    if mountpoint -q "${nas_mount}" && su -s /bin/sh -c "test -w \"${nas_mount}\"" "${var_app_user}"; then
+    # shellcheck disable=SC2016
+    if mountpoint -q "${nas_mount}" && su -s /bin/sh -c 'test -w "$1"' "${var_app_user}" unused "${nas_mount}"; then
       MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
       export MOUNT_B64
       node -e 'var fs=require("fs");var c=JSON.parse(fs.readFileSync("/etc/guest-portal/config.json","utf8"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,"base64").toString();fs.writeFileSync("/etc/guest-portal/config.json",JSON.stringify(c,null,2))'
@@ -496,12 +551,17 @@ case "$storage_choice" in
     else
       msg_error "SMB mount failed or is not writable by ${var_app_user}."
     fi
+    fi
     ;;
   3)
     read -r -p "  Existing mounted upload path (default: /mnt/nas/guest-photos): " nas_mount
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
-    if [[ -d "${nas_mount}" ]] && su -s /bin/sh -c "test -w \"${nas_mount}\"" "${var_app_user}"; then
-      su -s /bin/sh -c "mkdir -p \"${nas_mount}/backgrounds\"" "${var_app_user}"
+    # shellcheck disable=SC2016
+    if ! require_safe_nas_value "Upload path" "$nas_mount"; then
+      msg_error "Upload path was not written."
+    elif [[ -d "${nas_mount}" ]] && su -s /bin/sh -c 'test -w "$1"' "${var_app_user}" unused "${nas_mount}"; then
+      # shellcheck disable=SC2016
+      su -s /bin/sh -c 'mkdir -p "$1/backgrounds"' "${var_app_user}" unused "${nas_mount}"
       MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
       export MOUNT_B64
       node -e 'var fs=require("fs");var c=JSON.parse(fs.readFileSync("/etc/guest-portal/config.json","utf8"));c.uploadDir=Buffer.from(process.env.MOUNT_B64,"base64").toString();fs.writeFileSync("/etc/guest-portal/config.json",JSON.stringify(c,null,2))'

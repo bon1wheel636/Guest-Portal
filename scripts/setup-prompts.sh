@@ -311,6 +311,7 @@ ExecStart=/usr/bin/env node server.js
 Restart=always
 RestartSec=5
 Environment=NODE_ENV=production
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -345,6 +346,10 @@ gp_prompt_admin_password() {
   while true; do
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
+    if [[ ${#ADMIN_PASS} -lt 12 ]]; then
+      echo -e "${TAB}${RD}Password must be at least 12 characters. Try again.${CL}"
+      continue
+    fi
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
     echo
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
@@ -352,6 +357,32 @@ gp_prompt_admin_password() {
     fi
     echo -e "${TAB}${RD}Passwords do not match. Try again.${CL}"
   done
+}
+
+gp_secure_config_dir() {
+  local dir="${1:-/etc/guest-portal}"
+  umask 077
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  local name
+  for name in config.json storage.json sessions.json guest-tokens.json admin-sessions.json setup-token cookie-secret .smbcredentials; do
+    if [[ -f "${dir}/${name}" && ! -L "${dir}/${name}" ]]; then
+      chmod 600 "${dir}/${name}" 2>/dev/null || true
+    fi
+  done
+}
+
+gp_ensure_setup_token() {
+  local dir="${1:-/etc/guest-portal}"
+  gp_secure_config_dir "$dir"
+  if [[ -f "${dir}/config.json" ]] && grep -q '"adminHash": "<bcrypt_hash_placeholder>"' "${dir}/config.json"; then
+    if [[ ! -f "${dir}/setup-token" ]]; then
+      umask 077
+      openssl rand -hex 24 > "${dir}/setup-token" 2>/dev/null || node -e "process.stdout.write(require('crypto').randomBytes(24).toString('hex') + '\n')" > "${dir}/setup-token"
+      chmod 600 "${dir}/setup-token"
+    fi
+    echo "Admin setup token: ${dir}/setup-token (mode 0600). Open /admin.html and paste the token if setup is not done on this machine."
+  fi
 }
 
 gp_hash_admin_password() {
@@ -373,11 +404,11 @@ gp_hash_admin_password() {
     cd /
     # Single quotes keep the remote env expansions for the service-user shell.
     # shellcheck disable=SC2016
-    ADMIN_PASS="$password" APP_PATH="$app" NODE_BIN="$resolved" su --whitelist-environment=ADMIN_PASS,APP_PATH,NODE_BIN -s /bin/bash -c 'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS,10).then(function (h){process.stdout.write(h+\"\\n\")})"' "$user"
+    ADMIN_PASS="$password" APP_PATH="$app" NODE_BIN="$resolved" su --whitelist-environment=ADMIN_PASS,APP_PATH,NODE_BIN -s /bin/bash -c 'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS,12).then(function (h){process.stdout.write(h+\"\\n\")})"' "$user"
     return
   fi
   cd /
-  ADMIN_PASS="$password" APP_PATH="$app" env -u NODE_OPTIONS -u NODE_PATH "$resolved" -e 'require(process.env.APP_PATH + "/node_modules/bcrypt").hash(process.env.ADMIN_PASS,10).then(console.log)'
+  ADMIN_PASS="$password" APP_PATH="$app" env -u NODE_OPTIONS -u NODE_PATH "$resolved" -e 'require(process.env.APP_PATH + "/node_modules/bcrypt").hash(process.env.ADMIN_PASS,12).then(console.log)'
 }
 
 gp_prompt_new_admin_credentials() {
@@ -567,11 +598,18 @@ gp_write_setup_config_files() {
         var fs = require('fs');
         var path = '${gp_config_dir}/config.json';
         var config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : {};
+        var created = !fs.existsSync(path);
         config.adminUser = process.env.ADMIN_USER;
         config.adminHash = process.env.ADMIN_HASH;
         if (config.uploadDir === undefined) config.uploadDir = '';
         if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
         if (!config.adminSessionTimeoutMinutes) config.adminSessionTimeoutMinutes = 15;
+        if (created) {
+          config.listenHost = '127.0.0.1';
+          config.trustedProxy = 'loopback';
+          config.requireVerifiedUnifiClient = true;
+          config.unifiTlsInsecure = false;
+        }
         fs.writeFileSync(path, JSON.stringify(config, null, 2));
       "
       ;;
@@ -580,11 +618,18 @@ gp_write_setup_config_files() {
         var fs = require('fs');
         var path = '${gp_config_dir}/config.json';
         var config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : {};
+        var created = !fs.existsSync(path);
         config.adminUser = 'admin';
         config.adminHash = '<bcrypt_hash_placeholder>';
         if (config.uploadDir === undefined) config.uploadDir = '';
         if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
         if (!config.adminSessionTimeoutMinutes) config.adminSessionTimeoutMinutes = 15;
+        if (created) {
+          config.listenHost = '127.0.0.1';
+          config.trustedProxy = 'loopback';
+          config.requireVerifiedUnifiClient = true;
+          config.unifiTlsInsecure = false;
+        }
         fs.writeFileSync(path, JSON.stringify(config, null, 2));
       "
       ;;
@@ -598,7 +643,11 @@ gp_write_setup_config_files() {
             adminHash: '<bcrypt_hash_placeholder>',
             uploadDir: '',
             sessionExpirationMinutes: 10,
-            adminSessionTimeoutMinutes: 15
+            adminSessionTimeoutMinutes: 15,
+            listenHost: '127.0.0.1',
+            trustedProxy: 'loopback',
+            requireVerifiedUnifiClient: true,
+            unifiTlsInsecure: false
           }, null, 2));
         }
       "
@@ -613,7 +662,11 @@ gp_write_setup_config_files() {
             adminHash: '<bcrypt_hash_placeholder>',
             uploadDir: '',
             sessionExpirationMinutes: 10,
-            adminSessionTimeoutMinutes: 15
+            adminSessionTimeoutMinutes: 15,
+            listenHost: '127.0.0.1',
+            trustedProxy: 'loopback',
+            requireVerifiedUnifiClient: true,
+            unifiTlsInsecure: false
           }, null, 2));
         }
       "
@@ -648,6 +701,8 @@ gp_write_setup_config_files() {
   [[ -f "${gp_config_dir}/sessions.json" ]] || echo '{}' > "${gp_config_dir}/sessions.json"
   [[ -f "${gp_config_dir}/guest-tokens.json" ]] || echo '{}' > "${gp_config_dir}/guest-tokens.json"
   chown -R "${gp_app_user}:${gp_app_group}" "$gp_config_dir" "${gp_app_dir}/uploads"
+  gp_secure_config_dir "$gp_config_dir"
+  gp_ensure_setup_token "$gp_config_dir"
 }
 
 gp_admin_login_message() {

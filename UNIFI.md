@@ -34,7 +34,7 @@ The proxy target is Home Assistant on port 8123. Trust the proxy in `configurati
 http:
   use_x_forwarded_for: true
   trusted_proxies:
-    - 192.168.0.10
+    - 192.0.2.10
 ```
 
 Create the guest login under **Settings > People > Users**. Leave **Administrator** off, and do not attach the login to a Person. A non-administrator cannot open Settings.

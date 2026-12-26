@@ -1,25 +1,26 @@
 // Request scheme/host helpers for reverse-proxy deployments (e.g. Nginx Proxy Manager).
 // Extracted for unit tests; server.js is the production consumer.
+// Forwarded headers are used only after Express trust proxy has accepted the hop.
+// Prefer the stored public portal URL over request Host values.
 
 function forwardedProto(req) {
-  const raw =
-    (req && typeof req.get === 'function' && req.get('X-Forwarded-Proto')) ||
-    (req && req.protocol) ||
-    'http';
-  return String(raw).split(',')[0].trim().toLowerCase();
+  if (req && req.secure) return 'https';
+  if (req && req.protocol) return String(req.protocol).split(',')[0].trim().toLowerCase();
+  return 'http';
 }
 
 function requestHost(req) {
-  const raw =
-    (req && typeof req.get === 'function' && (req.get('X-Forwarded-Host') || req.get('Host'))) || '';
-  return String(raw).split(',')[0].trim();
+  // req.hostname already respects trust proxy. Do not read X-Forwarded-Host
+  // from an untrusted hop.
+  if (req && req.hostname) return String(req.hostname).trim();
+  const raw = (req && typeof req.get === 'function' && req.get('Host')) || '';
+  return String(raw).split(',')[0].trim().replace(/:\d+$/, '');
 }
 
 /**
  * Origin for absolute QR / handoff URLs when no explicit portal URL is stored.
- * Honors X-Forwarded-* when Express trust proxy is enabled, and upgrades a stored
- * http:// portalPublicUrl to https when the incoming request is HTTPS (common when
- * the admin saved the internal Node listener URL but guests use the public hostname).
+ * Uses req.secure / trusted proxy data only, and upgrades a stored http://
+ * portalPublicUrl to https when the incoming request is HTTPS.
  */
 function publicBaseUrl(req, portalPublicUrl) {
   const configured = typeof portalPublicUrl === 'string' ? portalPublicUrl.trim() : '';
@@ -43,7 +44,8 @@ function publicBaseUrl(req, portalPublicUrl) {
     }
   }
 
-  const host = requestHost(req);
+  const hostHeader = (req && typeof req.get === 'function' && req.get('Host')) || requestHost(req);
+  const host = String(hostHeader || '').split(',')[0].trim();
   if (!host) return '';
   return `${forwardedProto(req)}://${host}`;
 }

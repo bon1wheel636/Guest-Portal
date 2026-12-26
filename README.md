@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.4.3-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -27,7 +27,7 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
   - View & revoke session codes
 - 👥 Multiple guests per room support
 - 🖼️ Customizable landing page background with optional hero entry view
-- 🔐 Secure uploads directory with Basic Auth
+- 🔐 Admin panel uses a session login; scripts may still send HTTP Basic Auth
 - 💾 NAS storage support (NFS/SMB mount for guest photos)
 - 🧱 Proxmox LXC container deployment
 - 🧪 Comprehensive test suite
@@ -51,26 +51,34 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
 
 ### Proxmox production (no git on host)
 
-Run this from a **clean root shell** on the Proxmox host. Do not export `BASH_ENV` or `ENV`. The preferred form downloads the file, then starts it with a clean environment:
+Run this from a root shell on the Proxmox host. The one-liner downloads the tagged installer and runs it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh | bash
 ```
 
-The older one-liner still works, but `bash -c` inherits `BASH_ENV` from the current shell before `install.sh` can clear it:
+The safer alternative is to download the installer, verify the checksum, then run it. Replace the checksum with the value published for that tag if you are installing a later release:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "<sha256>  install.sh" | sha256sum -c -
+bash install.sh
 ```
 
-Useful modes, still as one line each:
+Useful modes:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --dry-run
-curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh -o /root/guest-portal-install.sh && env -i bash /root/guest-portal-install.sh --update <ctid>
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh | bash -s -- --update <ctid>
+bash install.sh --dry-run
+bash install.sh --update <ctid>
 ```
 
-`install.sh` and `setup.sh` re-exec with a reduced environment and keep `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when each value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`, and contains no control characters. `env -i` clears those proxy variables before `install.sh` starts. On a host that needs a proxy, run the downloaded file from a clean root shell with the proxy variables set.
+`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. The steps are in [RELEASING.md](RELEASING.md). It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer. `install.sh` keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when the value passes the same character check `setup.sh` uses, and it warns and drops a value that fails.
+
+### Security notes
+
+The caller environment is assumed trusted. A root shell that already exports `BASH_ENV`, `ENV`, or functions can run code before `install.sh` starts. The installer still unsets imported functions and aliases, calls tools by absolute path, and uses bash builtins for `read` and `exit` as defense-in-depth.
 
 The installer prints a standard LXC build readout. Pass `--plain`, or set `NO_COLOR`, for logs. Sample output, with placeholders only:
 
@@ -101,12 +109,12 @@ Creating a Guest Portal LXC using the above settings
 
 A static address in that readout would show as `192.0.2.10/24`. The first summary shows the admin password as `pending` because that prompt comes later. After the prompt, passwords are `set` or `not set`. Printed hostnames, bridges, addresses, DNS, and version strings drop C0 controls, DEL, and UTF-8 C1 sequences, and they keep valid multibyte characters such as À.
 
-Upgrade notes, if a checkout fails after this installer lands on main:
+Upgrade notes, if a checkout fails after this installer is published:
 
 - Reduced environment: rerun from a clean root shell, and set proxy variables again if the host needs them.
 - Helper re-hash: restore `scripts/lib/readout.sh` so its SHA-256 matches `MANIFEST.md`.
 - Group-writable helper path: run `chmod go-w` on `scripts`, `scripts/lib`, and `scripts/lib/readout.sh`.
-- MANIFEST mismatch: restore the checkout files, or copy a matching `MANIFEST.md` from the same commit. `install.sh` downloads `setup.sh`, `scripts/lib/readout.sh`, and `MANIFEST.md` from `https://raw.githubusercontent.com`, hashes them with the system `sha256sum`, and refuses to run if a SHA-256 is missing or does not match. It hashes those files again immediately before `bash` runs `setup.sh`. `GUEST_PORTAL_RAW_BASE` is ignored unless `GUEST_PORTAL_INSTALL_TEST=1`, and even then the URL must be `https://raw.githubusercontent.com`. `--branch` and that override cannot be used together. From a git checkout, keep `scripts/lib/readout.sh` and `MANIFEST.md` next to the installer. The checkout is hashed against that manifest. The helper path must stay under the script directory, with no symlink in `scripts`, `scripts/lib`, or `readout.sh`, and those paths must be owned by root or the script owner and not group- or other-writable. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
+- MANIFEST mismatch: restore the checkout files, or copy a matching `MANIFEST.md` from the same commit. `install.sh` downloads the pinned release tarball, hashes it with the system `sha256sum`, and refuses to extract it if the SHA-256 does not match the hash pinned in `install.sh`. From a git checkout, keep `scripts/lib/readout.sh` and `MANIFEST.md` next to the installer. The checkout is hashed against that manifest. The helper path must stay under the script directory, with no symlink in `scripts`, `scripts/lib`, or `readout.sh`, and those paths must be owned by root or the script owner and not group- or other-writable. A lone `setup.sh` on stdin or through process substitution does not load a helper from the current directory and does not download one.
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
 
@@ -115,7 +123,9 @@ See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside 
 Create a Debian 13 or 12 LXC (1 CPU, 512 MiB RAM, 4 GB disk), enter it as root, then:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/scripts/setup-container.sh
+echo "c0d94051758e015572f162ff2d544340e7ae5ee85bfb34ec3ba474fcbdf77cfa  setup-container.sh" | sha256sum -c -
+bash setup-container.sh
 ```
 
 ### Optional host git checkout
@@ -141,6 +151,11 @@ bash setup.sh
   1. **Nginx Proxy Manager** — step-by-step NPM dashboard instructions
   2. **New NGINX container** — creates a dedicated LXC with auto-configured config
   3. **Skip / Manual** — configure your own proxy later
+- The reverse proxy must append to `X-Forwarded-For` and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. Generic nginx:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
 
 ## 📄 Documentation
 
@@ -166,15 +181,22 @@ bash setup.sh
 
 ## 🔐 Security
 
-- All admin API endpoints protected with bcrypt-authenticated HTTP Basic Auth
+- All admin API endpoints require the admin session cookie from the `/admin.html` sign-in form. HTTP Basic Auth remains available for scripts
 - Cryptographically secure token generation (`crypto.randomBytes`)
-- `/admin.html` uses browser HTTP Basic Auth only (no duplicate login form)
-- Rate limiting on all routes (60 req/min)
+- `/admin.html` uses a session login form. The session cookie is HttpOnly. Sign out clears that session
+- Rate limiting on all routes (200 req/min)
+- Node listens on `127.0.0.1` by default. Set `listenHost` when the reverse proxy is on another host, and set `trustedProxy` to that proxy address. An upgraded config with no `listenHost` still listens on every interface and logs a warning until you set `listenHost` and allow TCP 3000 only from the reverse proxy
+- `trustedProxy` stays loopback-only unless it is set. On upgrade, `updateguest update` asks for the proxy IP or CIDR when the key is missing. Skip or a non-interactive run keeps loopback-only. Set it later with `updateguest update --trusted-proxy <ip/cidr>`. The value must be a proxy address or CIDR (`/16` or stricter for IPv4, `/32` or stricter for IPv6). Catch-all ranges, unspecified addresses, and zone IDs are refused. An invalid stored value is ignored at startup and the portal trusts loopback only
+- First-run admin setup requires the install token in `/etc/guest-portal/setup-token` unless the request is direct loopback on the box with no `Forwarded`, `X-Forwarded-*`, or `X-Real-IP` header
 - Input validation prevents XSS and path traversal attacks
-- Guest uploads require an active guest token before files are accepted
+- Guest uploads require an active visit. The browser sends the HttpOnly `guestToken` cookie. Registration sets that cookie and does not return the token in the JSON body. API clients may send the same token in `X-Guest-Token`
+- When UniFi is configured, registration and resume require a controller-verified guest client whose listed IP matches the requester. Resume also requires the guest name. A device-link code still opens a visit on another phone
+- UniFi TLS pinning checks the certificate fingerprint before the API key is sent. A configured pin is used even when skip-verify is on. If an upgraded install still skips verification and has no pin, startup and Admin Settings warn that the API key would be sent over unverified TLS. Capture the controller fingerprint from Admin Settings before relying on that connection
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
-- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability
-- HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
+- Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability. Dashboard URL checks decode IPv4-compatible, SIIT-mapped, NAT64, 6to4, and Teredo addresses, then connect to the IP that was resolved and validated while keeping the original Host header and TLS server name
+- HTTPS reverse proxies: Guest Portal trusts loopback unless `trustedProxy` lists the proxy address, and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
+- The reverse proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied value through unchanged. Otherwise a guest can spoof the address used for the UniFi client IP match. See the reverse proxy note above
+- The Smart Home iframe keeps `allow-scripts` with `allow-same-origin` because the dashboard is proxied on the portal origin and Home Assistant needs both. That pair is acceptable only while the frame stays on this origin. Tightening the sandbox means serving the dashboard on a separate origin
 - Session codes are one-time and time-limited
 - Guest tokens for persistent sessions with expiration dates
 - HTTPS support with TLS 1.2+, HSTS, and security headers (via nginx config)
@@ -184,7 +206,7 @@ bash setup.sh
 
 ## Tests and CI
 
-GitHub Actions runs on every pull request and on pushes to `main`. The workflow (`.github/workflows/ci.yml`) grants `contents: read` and does not use repository secrets. It has three jobs: **node** (`npm test` on Node.js 20), **shell** (shellcheck on the installer and test scripts), and **integration** (`test-suite.sh` against a server started in the job).
+GitHub Actions runs on every pull request and on pushes to `main`. The workflow (`.github/workflows/ci.yml`) grants `contents: read` and does not use repository secrets. It has three jobs: **node** (`npm test` on Node.js 20), **shell** (shellcheck on the installer and test scripts, plus `scripts/test-nas-quoting.sh` and `scripts/test-trusted-proxy.sh`), and **integration** (`test-suite.sh` against a server started in the job).
 
 ```bash
 npm test
@@ -239,7 +261,7 @@ bash setup-local.sh
 This interactive script prompts for admin credentials and creates the configuration files. It replaces `config.json`, so use it for a local checkout, not for the portal container.
 
 ### Option 3: First-Run Web Setup
-If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form where you can create the admin account directly in the browser.
+If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form. Paste the token from `/etc/guest-portal/setup-token` when the page is opened through the reverse proxy. Direct loopback on the portal host can complete setup without pasting the token. The token file is mode 0600 and is deleted after the first successful setup.
 
 ## Admin commands
 

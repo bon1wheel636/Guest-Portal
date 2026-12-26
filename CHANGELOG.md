@@ -6,7 +6,83 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
----
+## [1.5.0] - 2026-12-26
+
+### Added
+- One-time admin setup token in `/etc/guest-portal/setup-token` (mode 0600). First-run web setup requires that token when the request arrives through the reverse proxy. Direct loopback setup on the box still works. The token is deleted after the first successful setup.
+- Configurable `listenHost` (new installs default to `127.0.0.1`) and `trustedProxy` (default `loopback`).
+- UniFi TLS certificate verification, optional SHA-256 fingerprint pinning, and an explicit `unifiTlsInsecure` opt-out for self-signed consoles.
+- Signed `unifiClient` cookie after `/guest/s/<site>/` so registration and resume never trust a JSON MAC alone. The cookie is issued only when the requester IP matches the UniFi client `ipAddress`, unless `unifiAllowNatClientIp` is explicitly true.
+- Content Security Policy and related headers from Node for direct hits. Nginx remains the main source of HSTS and framing headers.
+- Node unit tests for security helpers, dashboard URL allowlisting, UniFi TLS defaults, and archiver zip output.
+- The GitHub Actions shell job also runs `scripts/test-nas-quoting.sh` and `scripts/test-trusted-proxy.sh`.
+
+### Changed
+- Guest registration and resume require a controller-verified UniFi client when UniFi is configured. A client-supplied MAC is rejected unless it matches the signed landing cookie and the controller currently lists that client. If the controller cannot be reached, the portal fails closed with a guest-facing message. Resume requires the registered guest name. A device-link code remains the path for another phone.
+- New installs set `requireVerifiedUnifiClient` to true in `setup.sh` and `config.template.json`. `setup-local.sh` still writes false for local development only and prints that this config must never be used in production.
+- Dashboard URL checks refuse `127.0.0.0/8`, `0.0.0.0/8`, `169.254.0.0/16`, `::1`, `::`, `fe80::/10`, IPv4-mapped forms of those addresses, and decimal IPv4 hosts. They also decode IPv4-compatible, SIIT-mapped, NAT64 well-known, NAT64 local-use `64:ff9b:1::/48`, 6to4 `2002::/16`, and Teredo `2001::/32` addresses, then connect to the IP that was resolved and validated.
+- Overnight guest-type defaults no longer include Smart Home. An admin can turn it on per type.
+- New bcrypt hashes use cost 12. Existing hashes still verify.
+- `adminSessionTimeoutMinutes` now controls the admin session cookie lifetime (default 12 hours).
+- Device-link codes are 16 hex characters (8 random bytes) and stay single-use.
+- Guest pages keep the visit token in an HttpOnly cookie. API clients may still send `X-Guest-Token`, and the server validates that header the same way.
+- New admin passwords must be at least 12 characters. Existing hashes still sign in.
+- Admin sign-in lockout is stored in `/etc/guest-portal/login-failures.json` (mode 0600) and survives a restart.
+- Browser handoff codes are single-use once the real browser claims them.
+- `script-src` and `style-src` no longer allow `'unsafe-inline'`. Portal pages load scripts and styles from same-origin files. Remaining style changes use the CSSOM.
+- Guest `POST /register` sets the HttpOnly visit cookie and no longer returns the token in the JSON body. Admin registration still returns a token for the admin panel. API clients may still send `X-Guest-Token`.
+- The room iframe is sandboxed with `allow-scripts allow-same-origin allow-forms allow-modals`. That pair is acceptable only while the dashboard is proxied on the portal origin. Tightening the sandbox means serving the dashboard on a separate origin.
+- IPv4-mapped, IPv4-compatible, and SIIT `trustedProxy` values are stored as the embedded IPv4 address. A mapped prefix shorter than `/112` is refused, so `/97` through `/111` cannot trust every IPv4 client.
+- CORS allows only the configured public portal origin.
+- Dashboard URL checks fetch only the configured Home Assistant origins or `dashboardUrlAllowlist`, and they refuse loopback and link-local addresses.
+- Event names are limited to letters, numbers, spaces, and basic punctuation. CSV export prefixes formula cells with `'`.
+- `archiver` is 8.x. Admin zip downloads still use the zip directory layout.
+- Rate limiting runs before JSON parsing, and JSON bodies are limited to 64kb.
+- README documents the 200 requests/minute limit that the code already used.
+- Secret files under `/etc/guest-portal` are created with umask 077, directory mode 0700, and file mode 0600. Updates repair existing modes.
+
+### Upgrade notes
+- **Listen address.** New installs write `listenHost: "127.0.0.1"`. A reverse proxy on another host cannot reach that listener. Set `listenHost` to the portal LXC address (example `192.0.2.10`) and `trustedProxy` to the proxy address (example `192.0.2.8`), then restart `guest-portal`. Restrict TCP 3000 to that proxy. Existing configs that never stored `listenHost` keep listening on every interface so a remote proxy does not go dark on update. The service logs a startup warning, and `updateguest update` prints the one-time `listenHost` change and a firewall example that allows TCP 3000 only from the reverse proxy (example `192.0.2.8`). Set `listenHost` when you are ready to lock that down.
+- **Trust proxy.** The default stays loopback-only. Unique-local addresses are no longer trusted automatically. When an upgraded config has no `trustedProxy`, `updateguest update` asks for the reverse proxy IP or CIDR on an interactive terminal. Empty input or `skip` keeps loopback-only and warns that a proxy on another host can lock out LAN admin access, apply rate limits to the proxy as one client, and break Secure cookies or HTTPS detection. A non-interactive run, including `--yes`, keeps loopback-only and prints the same warning plus `updateguest update --trusted-proxy <ip/cidr>`. Closed stdin or five refused answers also keep loopback-only. `setup.sh`, `updateguest`, and the server share one validator. It refuses unspecified addresses, zone IDs, prefixes shorter than `/16` for IPv4 or `/32` for IPv6, and any range that covers all of IPv4 or all of IPv6, including dotted forms such as `::ffff:0.0.0.0/96` and `::0.0.0.0/96`. Mapped, compatible, and SIIT forms are converted to IPv4, and a mapped prefix shorter than `/112` is refused. A value Express cannot compile is refused. If a stored `trustedProxy` is invalid, startup logs a warning and trusts loopback only. An install that already set a valid `trustedProxy` is left unchanged.
+- **UniFi client verification.** After UniFi is configured, guests must land through `/guest/s/<site>/` so the portal can verify the phone with the controller. Registration that only posts a MAC is rejected. The portal also requires the requester IP to match the controller `ipAddress`. The reverse proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass the client's value through, or that IP match can be spoofed. Resume needs the guest name. If guests reach the portal through NAT and the controller lists a different address, set `unifiAllowNatClientIp` to true. Resume fails closed if the controller is unreachable.
+- **UniFi TLS.** New installs verify the console certificate. Existing installs that already have `unifiConsoleUrl` and no `unifiTlsInsecure` keep skip-verify so a self-signed console still works. The process and Admin Settings show a warning when the API key would be sent over unverified TLS with no pin. Use **Capture and save controller fingerprint** in Admin Settings, or `POST /admin-api/unifi/capture-pin`, to store the controller SHA-256 pin. A configured fingerprint is always checked, including when skip-verify is on.
+- **First-run setup.** Open `/admin.html` on the portal host, or paste the token from `/etc/guest-portal/setup-token`. The installer prints that path. Delete is automatic after setup succeeds.
+- **Overnight Smart Home.** Newly seeded overnight types start with Smart Home off. Existing saved guest types keep the permissions already stored.
+- **Uploads.** Guest pages send the HttpOnly visit cookie. API clients may send `X-Guest-Token`. Query-string `?token=` is rejected.
+- **Restore.** After extracting a config backup, `chmod 700 /etc/guest-portal` and `chmod 600` the secret files. See [BACKUP.md](BACKUP.md).
+- **Install.** Use the `curl | bash` one-liner, or download the tagged `install.sh`, check its SHA-256, then run it. The installer downloads the pinned release tarball, refuses to extract it unless the SHA-256 matches the hash in `install.sh`, and runs the extracted `setup.sh` with a clean environment. See the README.
+- **Admin password.** New passwords must be at least 12 characters. Existing shorter passwords still sign in until they are changed.
+
+### Fixed
+- HTTP Basic Auth on admin APIs uses the same sign-in lockout as `/admin-api/login`.
+- Guest `POST /register` rejects a room that is not in `guestData.rooms`.
+- `POST /guest/link-code` uses `getGuestSession()`, so an expired stay cannot mint a code.
+- Legacy unauthenticated `POST /session` is removed.
+- Cookie `Secure` and generated origins use `req.secure`, trusted proxy data, and the stored public portal URL.
+- Admin background uploads check magic bytes, matching guest uploads.
+- UniFi landing no longer issues a client cookie for a MAC whose controller IP does not match the requester.
+- Resume no longer returns a visit for an empty JSON body.
+- A configured UniFi certificate fingerprint is checked at TLS connect, including self-signed consoles and skip-verify.
+- Dashboard URL checks close the remaining loopback, unspecified, mapped, and `fe80::/10` bypasses, including IPv4-compatible, SIIT-mapped, NAT64, 6to4, and Teredo forms. The reachability check connects to the validated address and keeps the original Host header and TLS server name.
+- New in-container installs write `listenHost`, `trustedProxy`, `requireVerifiedUnifiClient`, and `unifiTlsInsecure`. The Smart Home proxy strips portal cookies and auth headers. The rate limiter skips a guest token only after the token validates.
+- Dashboard URL checks decode `::ffff:0:0:0:7f00:1` and refuse the embedded loopback address.
+- The rate limiter skips a dashboard cookie only after that dashboard session validates.
+- Fresh `setup.sh` installs validate the reverse proxy address before saving `trustedProxy`. A refused or skipped address no longer writes `listenHost` by itself. Interactive setup re-prompts until the address is valid, the user skips, stdin closes, or five refused answers, then leaves the lockout warning. A non-interactive refusal leaves `listenHost` and `trustedProxy` unchanged.
+- The Guests tab lists a pending device-link or handoff code without throwing when the code has no guest object.
+- `/guest/home` sends an unauthenticated visitor to `/index.html` instead of the missing `/guest/index.html`.
+- The trusted-proxy cover list refuses `::ffff:0:0:0:0/96` as its own prefix, separate from the SIIT `::ffff:0:0:0/96` bytes.
+- `setup.sh` passes NAS mount paths as positional arguments and rejects control characters before writing fstab.
+- First-run loopback setup is refused when proxy headers are present. Installers delete a stale `setup-token` after writing `adminHash`.
+- Admin `escapeHtml` encodes `"` and `'`. Dashboard links are limited to `http` and `https`.
+- Installer password prompts require at least 12 characters.
+- NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
+- SMB credential files are created with `install -m 600`.
+- `guest-portal.service` sets `UMask=0077`.
+- `install.sh` is a verify-then-run bootstrap. It unsets imported functions and aliases, unsets `BASH_ENV` and `ENV`, resets `PATH`, downloads the pinned release tarball into a temp directory, checks the tarball SHA-256 before extracting, and removes that directory on exit, failure, or interrupt. Setup runs only after that hash matches. It runs the extracted `setup.sh` under `env -i` with stdin closed, so leftover pipe bytes cannot become answers. The launch keeps `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the lowercase forms when the value uses only letters, digits, `.`, `-`, `_`, `:`, `/`, `@`, `%`, `,`, `[`, `]`, and `+`, and has no control characters. A value that fails that check is dropped with a warning before the tarball download.
+- The caller environment is assumed trusted. Unsetting functions, absolute tool paths, and bash builtins are defense-in-depth for a root shell that already controls `BASH_ENV`.
+- The release must upload `Guest-Portal-v1.5.0.tar.gz`, built by `scripts/build-release-tarball.sh` from the tree without `install.sh`. The build sets modes from the git index, so the hash does not depend on the builder umask. CI rebuilds that tarball under umask 022 and umask 077 and fails if either SHA-256 differs from the pin in `install.sh`. `RELEASING.md` lists the build, hash check, and upload steps.
+- Setup prompts, including the trusted-proxy prompt, read only from `/dev/tty`, and only after that device opens. Without a terminal, setup warns and continues on the non-interactive path. `updateguest` prompts use the same terminal rule.
+- The proxy prompt stops when the terminal closes, and it stops after five refused answers. A closed or non-interactive run warns and leaves the previous listen and trust settings unchanged. The shell CI job installs npm packages before the trusted-proxy checks and fails if a step hangs.
 
 ## [1.4.3] - 2026-12-26
 

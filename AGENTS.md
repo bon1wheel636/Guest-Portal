@@ -45,7 +45,7 @@ Track high-level items in [ROADMAP.md](ROADMAP.md) under **Sprint queue**.
   echo '{}' > /etc/guest-portal/guest-tokens.json
   ```
 - With the template `config.json` (placeholder `adminHash`), the app reports `setupRequired: true`. Create the admin account via the `/admin.html` first-run form, `POST /admin-api/setup`, or `bash setup-local.sh` (interactive).
-- After setup, `/admin.html` and admin API routes use browser HTTP Basic Auth. The configured username is stored in `config.json` as `adminUser` (default `admin`).
+- After setup, `/admin.html` uses a session login form. The session cookie is HttpOnly. Admin API routes accept that session cookie, and scripts may still send HTTP Basic Auth. The configured username is stored in `config.json` as `adminUser` (default `admin`).
 
 ### Lint / test / build
 - No linter is configured. `npm test` runs the Node scripts in `scripts/test-*.js`. GitHub Actions (`.github/workflows/ci.yml`) runs those tests, shellcheck, and `test-suite.sh` on pull requests and on pushes to `main`.

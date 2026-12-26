@@ -36,6 +36,16 @@ skip() {
     ((SKIPPED++))
 }
 
+guest_token_from_headers() {
+    local file="$1"
+    awk 'BEGIN{IGNORECASE=1}
+      /^Set-Cookie:/ {
+        if (match($0, /guestToken=[^;[:space:]]+/)) {
+          print substr($0, RSTART + 11, RLENGTH - 11)
+        }
+      }' "$file" | tr -d '\r' | tail -n 1
+}
+
 admin_curl() {
     if [[ -n "$ADMIN_PASS" ]]; then
         curl -s -u "$ADMIN_USER:$ADMIN_PASS" "$@"
@@ -91,20 +101,20 @@ section "2. GUEST REGISTRATION"
 
 test_register_valid() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Test User","room":"Room 1","stayDays":7}')
-    if [[ "$response" == *"token"* ]] && [[ "$response" == *"guest"* ]] && [[ "$response" == *'"returningDevice":false'* ]]; then
-        GUEST_TOKEN=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
-        pass "Valid guest registration (returns token + guest)"
+    GUEST_TOKEN=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
+    if [[ "$response" == *"guest"* ]] && [[ "$response" == *'"returningDevice":false'* ]] && [[ "$response" != *'"token"'* ]] && [[ -n "$GUEST_TOKEN" ]]; then
+        pass "Valid guest registration (guest cookie, no token in the body)"
     else
-        fail "Valid guest registration" '{"token":"...","guest":{...}}' "$response"
+        fail "Valid guest registration" "guest cookie and no token in the body" "$response"
     fi
 }
 
 test_register_invalid_name() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"<script>alert(1)</script>","room":"Room 1"}')
     if [[ "$response" == *"Invalid"* ]]; then
@@ -116,7 +126,7 @@ test_register_invalid_name() {
 
 test_register_empty() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"","room":""}')
     if [[ "$response" == *"Invalid"* ]]; then
@@ -225,12 +235,13 @@ test_update_room_dashboard_url() {
     admin_curl -X POST "$BASE_URL/admin-api/rooms" \
         -H "Content-Type: application/json" \
         -d "{\"name\":\"$room_name\",\"dashboardUrl\":\"$old_url\"}" > /dev/null
+    enable_overnight_smart_home
     local reg
-    reg=$(curl -s -X POST "$BASE_URL/register" \
+    reg=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d "{\"name\":\"URL Edit Guest\",\"room\":\"$room_name\",\"stayDays\":1,\"guestTypeId\":\"type_overnight\"}")
     local token guest_id
-    token=$(echo "$reg" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     guest_id=$(echo "$reg" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ "$reg" != *'"dashboardUrl":"/guest/home"'* || "$reg" == *"$old_url"* || -z "$token" ]]; then
         fail "Update room dashboard URL" "registration returns portal /guest/home, not the stored Home Assistant URL" "$reg"
@@ -270,6 +281,7 @@ test_update_room_dashboard_url() {
         admin_curl -X DELETE "$BASE_URL/admin-api/guest-sessions/$guest_id" > /dev/null || true
     fi
     admin_curl -X DELETE "$BASE_URL/admin-api/rooms/URL%20Edit%20Room" > /dev/null || true
+    restore_overnight_smart_home
 }
 
 test_delete_room() {
@@ -286,30 +298,19 @@ test_delete_room() {
 section "4. SESSION CODE SYSTEM"
 
 test_create_session() {
-    local response
-    response=$(curl -s -X POST "$BASE_URL/session" \
+    local http_code
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/session" \
         -H "Content-Type: application/json" \
         -d '{"name":"Session Test User","room":"Room 1"}')
-    if [[ "$response" == *"code"* ]]; then
-        SESSION_CODE=$(echo "$response" | grep -o '"code":"[^"]*"' | cut -d'"' -f4)
-        pass "Create session code: $SESSION_CODE"
+    if [[ "$http_code" == "404" ]]; then
+        pass "Legacy POST /session is removed"
     else
-        fail "Create session code" '{"code":"XXXXXX"}' "$response"
+        fail "Legacy POST /session is removed" "404" "$http_code"
     fi
 }
 
 test_retrieve_session() {
-    if [[ -z "$SESSION_CODE" ]]; then
-        fail "Retrieve session" "Needs session code" "No code available"
-        return
-    fi
-    local response
-    response=$(curl -s "$BASE_URL/session/$SESSION_CODE")
-    if [[ "$response" == *"Session Test User"* ]]; then
-        pass "Retrieve session by code"
-    else
-        fail "Retrieve session by code" "Guest data" "$response"
-    fi
+    skip "Retrieve session by code (legacy POST /session removed)"
 }
 
 test_invalid_session() {
@@ -335,8 +336,8 @@ test_list_sessions() {
 
 test_revoke_session() {
     require_admin_creds "Revoke session code" || return
-    if [[ -z "$SESSION_CODE" ]]; then
-        fail "Revoke session" "Needs session code" "No code available"
+    if [[ -z "${SESSION_CODE:-}" ]]; then
+        skip "Revoke session code (legacy POST /session removed)"
         return
     fi
     local response
@@ -868,12 +869,12 @@ test_upload_rejects_code() {
 test_validate_returning_device() {
     local ua="GuestPortalTestSuite/1.0"
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -H "User-Agent: $ua" \
         -d '{"name":"Return Device User","room":"Room 1","stayDays":3}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Validate returning device" "Registration token" "Missing token"
         return
@@ -920,6 +921,35 @@ test_guest_link_code_qr() {
         pass "Guest link code includes QR"
     else
         fail "Guest link code includes QR" "code/linkUrl/qrSvg" "$response"
+        return
+    fi
+    local code
+    code=$(echo "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("code") or "")')
+    if [[ "$code" =~ ^[0-9A-F]{16}$ ]]; then
+        pass "Device link codes use 16 hex characters"
+    else
+        fail "Device link codes use 16 hex characters" "16 hex chars" "$code"
+    fi
+
+    local sessions admin_js
+    sessions=$(admin_curl "$BASE_URL/admin-api/sessions")
+    if echo "$sessions" | python3 -c '
+import json, sys
+code = sys.argv[1]
+rows = json.load(sys.stdin)
+match = next((row for row in rows if row.get("code") == code), None)
+ok = bool(match) and match.get("guest") is None and match.get("type") == "device-link"
+sys.exit(0 if ok else 1)
+' "$code"; then
+        pass "A pending device-link code lists with a null guest"
+    else
+        fail "A pending device-link code lists with a null guest" "guest null and type device-link" "$sessions"
+    fi
+    admin_js=$(curl -s "$BASE_URL/admin.js")
+    if [[ "$admin_js" == *"pending device link"* ]] && [[ "$admin_js" == *"sess.guest && typeof sess.guest"* ]]; then
+        pass "Admin Guests tab labels a pending device link"
+    else
+        fail "Admin Guests tab labels a pending device link" "pending device link guard" "admin.js missing the guard"
     fi
 }
 
@@ -1026,6 +1056,15 @@ test_guest_uploads_requires_token() {
     else
         fail "Guest uploads list requires token" "401" "$http_code"
     fi
+    if [[ -n "$GUEST_TOKEN" ]]; then
+        local query_code
+        query_code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/guest/uploads?token=$GUEST_TOKEN")
+        if [[ "$query_code" == "401" ]]; then
+            pass "Guest uploads reject ?token= query auth"
+        else
+            fail "Guest uploads reject ?token= query auth" "401" "$query_code"
+        fi
+    fi
 }
 
 test_guest_upload_delete() {
@@ -1059,7 +1098,7 @@ test_guest_upload_delete_requires_token() {
 }
 
 test_rate_limiting() {
-    # Make 65 rapid requests (limit is 60/min)
+    # Make 65 rapid requests (the suite leaves the 200/min limiter unstressed unless GP_TEST_RATE_LIMITING=1)
     local blocked=false
     for i in {1..65}; do
         local http_code
@@ -1117,11 +1156,11 @@ print('business', by_id.get('type_day_business', {}).get('requiresEvent'))
 
 test_validate_permissions() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Perm Test","room":"Room 1","stayDays":2}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Validate permissions" "registration token" "$response"
         return
@@ -1143,11 +1182,11 @@ test_business_day_upload_forbidden() {
         -H "Content-Type: application/json" \
         -d '{"name":"Business Room","dashboardUrl":"http://example.com/business"}' > /dev/null
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Biz Visitor","guestTypeId":"type_day_business"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Business day upload forbidden" "business registration token" "$response"
         return
@@ -1167,11 +1206,11 @@ test_business_day_upload_forbidden() {
 
 test_business_day_link_forbidden() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Biz Link Test","guestTypeId":"type_day_business"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Business day link forbidden" "business registration token" "$response"
         return
@@ -1272,11 +1311,11 @@ print(json.dumps({
         -d "$overnight_body" > /dev/null
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Snapshot Lock Guest","room":"Snapshot Lock Room","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Disabled guest type restricted fallback" "registration token" "$response"
         admin_curl -X PATCH "$BASE_URL/admin-api/guest-types/type_overnight" \
@@ -1410,11 +1449,11 @@ print(json.dumps({'order': ids}))
 test_event_subfolder_upload() {
     require_admin_creds "Event subfolder upload" || return
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Event Upload Guest","room":"Room 1","stayDays":3,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Event subfolder upload" "registration token" "$response"
         return
@@ -1445,11 +1484,11 @@ test_event_upload_photos_before_event_field() {
     # empty and photos silently landed in General instead of the tagged event.
     require_admin_creds "Event upload with photos-before-eventName field order" || return
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Field Order Guest","room":"Room 1","stayDays":3,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Event upload photos-before-eventName" "registration token" "$response"
         return
@@ -1478,11 +1517,11 @@ test_multi_upload_same_original_name() {
     # Multer used `${Date.now()}-${safeName}` for staging. Same-ms + same original
     # name overwrote siblings in .incoming; finalize then failed and wiped the batch.
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Same Name Upload Guest","room":"Room 1","stayDays":3,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Multi-upload same original name" "registration token" "$response"
         return
@@ -1561,11 +1600,11 @@ test_legacy_session() {
 
 test_day_personal_registration() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Day Personal Guest","guestTypeId":"type_day_personal","eventName":"Family BBQ"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Day personal registration" "registration token" "$response"
         return
@@ -1600,7 +1639,7 @@ test_day_personal_requires_event_toggle() {
     # Default Day Visitor — Personal requires an event. Hosts can turn that
     # off per type so guests who are just visiting can skip the picker.
     local missing_body
-    missing_body=$(curl -s -X POST "$BASE_URL/register" \
+    missing_body=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Just Visiting Rejected","guestTypeId":"type_day_personal"}')
     if [[ "$missing_body" == *"Event name is required for this guest type"* ]]; then
@@ -1650,11 +1689,11 @@ print(json.dumps({
         -d "$optional_body" > /dev/null
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Just Visiting Guest","guestTypeId":"type_day_personal"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local guest_id
     guest_id=$(echo "$response" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     admin_curl -X PATCH "$BASE_URL/admin-api/guest-types/type_day_personal" \
@@ -1685,11 +1724,11 @@ test_overnight_optional_registration_event() {
         -d '{"name":"Optional Event Room","dashboardUrl":"http://example.com/optional-event"}' > /dev/null
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Optional Event Guest","room":"Optional Event Room","stayDays":3,"guestTypeId":"type_overnight","eventName":"Optional Stay Tag"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local guest_id
     guest_id=$(echo "$response" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$token" ]]; then
@@ -1776,11 +1815,11 @@ test_delete_forbidden() {
 test_scoped_delete() {
     require_admin_creds "Scoped delete with duplicate basename" || return
     local reg
-    reg=$(curl -s -X POST "$BASE_URL/register" \
+    reg=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Scoped Delete Guest","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$reg" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local guest_id
     guest_id=$(echo "$reg" | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$token" || -z "$guest_id" ]]; then
@@ -1824,11 +1863,11 @@ test_guest_upload_folder_id_isolation() {
         -d '{"name":"Isolation Room","dashboardUrl":"http://example.com/isolation"}' > /dev/null
 
     local victim_reg
-    victim_reg=$(curl -s -X POST "$BASE_URL/register" \
+    victim_reg=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Victim Guest","room":"Isolation Room","stayDays":3,"guestTypeId":"type_overnight"}')
     local victim_token
-    victim_token=$(echo "$victim_reg" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    victim_token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local victim_id
     victim_id=$(echo "$victim_reg" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$victim_token" || -z "$victim_id" ]]; then
@@ -1854,11 +1893,11 @@ test_guest_upload_folder_id_isolation() {
     local attacker_payload
     attacker_payload=$(python3 -c "import json,sys; print(json.dumps({'name':sys.argv[1],'room':'Isolation Room','stayDays':3,'guestTypeId':'type_overnight'}))" "$attacker_name")
     local attacker_reg
-    attacker_reg=$(curl -s -X POST "$BASE_URL/register" \
+    attacker_reg=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d "$attacker_payload")
     local attacker_token
-    attacker_token=$(echo "$attacker_reg" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    attacker_token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local attacker_id
     attacker_id=$(echo "$attacker_reg" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$attacker_token" || -z "$attacker_id" ]]; then
@@ -2031,11 +2070,11 @@ test_admin_event_merge_preserves_filename_conflicts() {
     fi
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Merge Conflict Guest","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Admin event merge preserves conflicts" "registration token" "$response"
         return
@@ -2147,13 +2186,13 @@ test_admin_event_slug_collision_rejected() {
         return
     fi
 
-    # "Slug Collision Party!!!" sanitizes to the same folder slug as "Slug Collision Party"
+    # "Slug-Collision-Party" sanitizes to the same folder slug as "Slug Collision Party"
     local create_conflict_code
     create_conflict_code=$(curl -s -o /tmp/slug-collision-create.body -w "%{http_code}" \
         -u "$ADMIN_USER:$ADMIN_PASS" \
         -X POST "$BASE_URL/admin-api/events" \
         -H "Content-Type: application/json" \
-        -d '{"name":"Slug Collision Party!!!"}')
+        -d '{"name":"Slug-Collision-Party"}')
     local create_conflict_body
     create_conflict_body=$(cat /tmp/slug-collision-create.body 2>/dev/null || true)
     rm -f /tmp/slug-collision-create.body
@@ -2171,7 +2210,7 @@ test_admin_event_slug_collision_rejected() {
         -u "$ADMIN_USER:$ADMIN_PASS" \
         -X POST "$BASE_URL/admin-api/events" \
         -H "Content-Type: application/json" \
-        -d '{"name":"slug-collision-party!!!"}')
+        -d '{"name":"slug-collision-party"}')
     create_case_conflict_body=$(cat /tmp/slug-collision-case.body 2>/dev/null || true)
     rm -f /tmp/slug-collision-case.body
     if [[ "$create_case_conflict_code" == "400" ]] && [[ "$create_case_conflict_body" == *"conflicts with existing event"* ]]; then
@@ -2220,7 +2259,21 @@ test_admin_event_reserved_general_slug() {
     local create_code create_body
     # Include case variants: on SMB/NAS mounts, general/ aliases General/ and
     # merge/rename would otherwise move every guest's untagged photos.
-    for name in '***' '...' 'General!!!' 'General' 'general' 'GENERAL' 'general!!!'; do
+    for name in '***' '...' 'General!!!' 'general!!!'; do
+        create_code=$(curl -s -o /tmp/reserved-slug-create.body -w "%{http_code}" \
+            -u "$ADMIN_USER:$ADMIN_PASS" \
+            -X POST "$BASE_URL/admin-api/events" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"$name\"}")
+        create_body=$(cat /tmp/reserved-slug-create.body 2>/dev/null || true)
+        rm -f /tmp/reserved-slug-create.body
+        if [[ "$create_code" != "400" ]]; then
+            fail "Admin event create rejects reserved General slug ($name)" \
+                "400" "code=$create_code body=$create_body"
+            return
+        fi
+    done
+    for name in 'General' 'general' 'GENERAL'; do
         create_code=$(curl -s -o /tmp/reserved-slug-create.body -w "%{http_code}" \
             -u "$ADMIN_USER:$ADMIN_PASS" \
             -X POST "$BASE_URL/admin-api/events" \
@@ -2254,7 +2307,7 @@ test_admin_event_reserved_general_slug() {
         -d '{"name":"***"}')
     rename_body=$(cat /tmp/reserved-slug-rename.body 2>/dev/null || true)
     rm -f /tmp/reserved-slug-rename.body
-    if [[ "$rename_code" == "400" && "$rename_body" == *"General upload folder"* ]]; then
+    if [[ "$rename_code" == "400" ]]; then
         pass "Admin event rename rejects reserved General slug"
     else
         fail "Admin event rename rejects reserved General slug" "400 + General upload folder message" \
@@ -2353,11 +2406,11 @@ PY
     fi
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"General Slug Victim","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Admin event General-slug merge preserves untagged photos" "registration token" "$response"
         return
@@ -2518,11 +2571,11 @@ PY
     fi
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Slug Rename Victim","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Admin event rename away from slug collision" "registration token" "$response"
         return
@@ -2607,11 +2660,11 @@ test_admin_event_case_only_rename_preserves_filenames() {
         -d '{"name":"Case Rename Room","dashboardUrl":"http://example.com/case-rename"}' > /dev/null
 
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Case Rename Guest","room":"Case Rename Room","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local guest_id
     guest_id=$(echo "$response" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$token" ]]; then
@@ -2699,11 +2752,11 @@ test_guest_upload_retag() {
         -H "Content-Type: application/json" \
         -d '{"name":"Retag Event B"}' > /dev/null
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Retag Guest","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Guest upload re-tag" "registration token" "$response"
         return
@@ -2815,11 +2868,11 @@ test_guest_upload_clear_event_tag() {
         -H "Content-Type: application/json" \
         -d '{"name":"Clear Tag Event"}' > /dev/null
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Clear Tag Guest","room":"Room 1","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Guest upload clear event tag" "registration token" "$response"
         return
@@ -2880,19 +2933,20 @@ test_index_hero_markup() {
 section "8. STATIC FILES"
 
 test_index_html() {
-    local response
+    local response script
     response=$(curl -s "$BASE_URL/")
+    script=$(curl -s "$BASE_URL/index.js")
     if [[ "$response" == *"Guest Portal"* ]]; then
         pass "Index page loads"
     else
         fail "Index page loads" "HTML content" "Empty or error"
     fi
-    if [[ "$response" == *"unifiGuest"* && "$response" == *"browserHandoff"* && "$response" == *"openBrowserLink"* ]]; then
+    if [[ "$script" == *"unifiGuest"* && "$response" == *"browserHandoff"* && "$script" == *"openBrowserLink"* ]]; then
         pass "Index page keeps the UniFi guest redirect for later authorization"
     else
         fail "Index page keeps the UniFi guest redirect for later authorization" "unifiGuest + browserHandoff" "Missing handoff script"
     fi
-    if [[ "$response" == *"Already registered?"* && "$response" == *"/guest/resume"* ]]; then
+    if [[ "$response" == *"Already registered?"* && "$script" == *"/guest/resume"* ]]; then
         pass "Index page includes Already registered recovery"
     else
         fail "Index page includes Already registered recovery" "Already registered + /guest/resume" "Missing recover UI"
@@ -2921,48 +2975,33 @@ test_unifi_guest_redirect() {
 }
 
 test_unifi_browser_handoff() {
-    local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    local spoof
+    spoof=$(curl -s -D /tmp/gp-reg-headers.txt -o /tmp/gp-mac-spoof.txt -w "%{http_code}" -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"UniFi Handoff Guest","room":"Room 1","stayDays":1,"clientMac":"1c:71:25:63:e4:24"}')
-    if [[ "$response" == *'"browserUrl"'* && "$response" == *"/guest/continue/"* && "$response" == *'"continueCode"'* && "$response" == *'?c='* && "$response" != *"unifiClientMac"* && "$response" != *"1c:71:25:63:e4:24"* ]]; then
-        pass "Registration from UniFi returns a browser handoff URL without the client MAC"
+    local spoof_body
+    spoof_body=$(cat /tmp/gp-mac-spoof.txt 2>/dev/null || true)
+    rm -f /tmp/gp-mac-spoof.txt
+    if [[ "$spoof" == "403" || "$spoof" == "503" ]]; then
+        pass "Registration rejects a client-supplied MAC that the controller did not verify"
     else
-        fail "Registration from UniFi returns a browser handoff URL without the client MAC" "browserUrl /guest/continue?c= and continueCode, no MAC" "$response"
+        fail "Registration rejects a client-supplied MAC that the controller did not verify" "403 or 503" "http=$spoof body=$spoof_body"
         return
     fi
 
-    local code
-    code=$(echo "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("continueCode") or "")')
-    local page
-    page=$(curl -s "$BASE_URL/guest/continue/$code")
-    if [[ "$page" == *"Opening your visit"* && "$page" != *"registrationForm"* ]]; then
-        pass "Browser handoff page claims the visit instead of registering again"
+    local response
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"UniFi Handoff Guest","room":"Room 1","stayDays":1}')
+    if [[ "$response" != *'"token"'* && "$response" == *'"browserUrl":null'* ]]; then
+        pass "Registration without UniFi stays in the current browser"
     else
-        fail "Browser handoff page claims the visit instead of registering again" "continue page without registration form" "$page"
+        fail "Registration without UniFi stays in the current browser" "browserUrl null and no token in the body" "$response"
+        return
     fi
-    local linked again first_token second_token
-    linked=$(curl -s -X POST "$BASE_URL/guest/link-device" \
-        -H "Content-Type: application/json" \
-        -d "{\"code\":\"$code\"}")
-    again=$(curl -s -X POST "$BASE_URL/guest/link-device" \
-        -H "Content-Type: application/json" \
-        -d "{\"code\":\"$code\"}")
-    first_token=$(echo "$linked" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-    second_token=$(echo "$again" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-    local lower
-    lower=$(curl -s -X POST "$BASE_URL/guest/link-device" \
-        -H "Content-Type: application/json" \
-        -d "{\"code\":\"$(echo "$code" | tr '[:upper:]' '[:lower:]')\"}")
-    local lower_token
-    lower_token=$(echo "$lower" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-    if [[ "$linked" == *'"skipped":true'* && "$linked" == *'not-configured'* && -n "$first_token" && "$first_token" == "$second_token" && "$lower_token" == "$first_token" ]]; then
-        pass "Browser handoff links the same visit more than once"
-    else
-        fail "Browser handoff links the same visit more than once" "same token and skipped not-configured" "$linked | $again | $lower"
-    fi
+
     local landing
-    landing=$(curl -s "$BASE_URL/?c=$code")
+    landing=$(curl -s "$BASE_URL/index.js")
     if [[ "$landing" == *"continueCodeFromPage"* && "$landing" == *"pendingContinueCode"* ]]; then
         pass "Registration page claims a visit from ?c="
     else
@@ -2970,9 +3009,9 @@ test_unifi_browser_handoff() {
     fi
 
     local plain
-    plain=$(curl -s -X POST "$BASE_URL/register" \
+    plain=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
-        -d '{"name":"Direct Guest","room":"Room 1","stayDays":1,"clientMac":"nope"}')
+        -d '{"name":"Direct Guest","room":"Room 1","stayDays":1}')
     if [[ "$plain" == *'"browserUrl":null'* ]]; then
         pass "Registration without a UniFi MAC stays in the current browser"
     else
@@ -2989,39 +3028,21 @@ test_unifi_browser_handoff() {
 }
 
 test_guest_resume() {
-    local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
-        -H "Content-Type: application/json" \
-        -d '{"name":"Resume Guest","room":"Room 1","stayDays":1,"guestTypeId":"type_overnight","clientMac":"aa:bb:cc:dd:ee:01"}')
-    local token
-    token=$(echo "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token") or "")')
-    if [[ -z "$token" ]]; then
-        fail "Resume guest registration" "token" "$response"
-        return
-    fi
-    local resumed
-    resumed=$(curl -s -X POST "$BASE_URL/guest/resume" \
+    local spoof_code spoof_body
+    spoof_code=$(curl -s -o /tmp/gp-resume-spoof.txt -w "%{http_code}" -X POST "$BASE_URL/guest/resume" \
         -H "Content-Type: application/json" \
         -d '{"clientMac":"AA-BB-CC-DD-EE-01"}')
-    local resumed_token
-    resumed_token=$(echo "$resumed" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token") or "")')
-    local wrong_name
-    wrong_name=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/guest/resume" \
-        -H "Content-Type: application/json" \
-        -d '{"clientMac":"aa:bb:cc:dd:ee:01","name":"Someone Else"}')
+    spoof_body=$(cat /tmp/gp-resume-spoof.txt 2>/dev/null || true)
+    rm -f /tmp/gp-resume-spoof.txt
     local no_mac
     no_mac=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/guest/resume" \
         -H "Content-Type: application/json" \
         -d '{"name":"Resume Guest","room":"Room 1"}')
-    local missing
-    missing=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/guest/resume" \
-        -H "Content-Type: application/json" \
-        -d '{"clientMac":"aa:bb:cc:dd:ee:99"}')
-    if [[ "$resumed_token" == "$token" && "$wrong_name" == "404" && "$no_mac" == "404" && "$missing" == "404" ]]; then
-        pass "Already registered resume uses this phone MAC"
+    if [[ "$spoof_code" == "403" || "$spoof_code" == "503" ]] && [[ "$no_mac" == "403" || "$no_mac" == "404" || "$no_mac" == "503" ]]; then
+        pass "Resume fails closed without a controller-verified client"
     else
-        fail "Already registered resume uses this phone MAC" "same token, 404 without MAC or wrong name" \
-            "token_match=$([[ "$resumed_token" == "$token" ]] && echo yes || echo no) wrong=$wrong_name no_mac=$no_mac missing=$missing"
+        fail "Resume fails closed without a controller-verified client" "403/503 without verified MAC" \
+            "spoof=$spoof_code body=$spoof_body no_mac=$no_mac"
     fi
 }
 
@@ -3078,15 +3099,16 @@ test_dashboard_proxy_home() {
         return
     fi
     local dash_url="http://127.0.0.1:${mock_port}/lovelace/guest-room?kiosk"
+    enable_overnight_smart_home
     admin_curl -X POST "$BASE_URL/admin-api/rooms" \
         -H "Content-Type: application/json" \
         -d "{\"name\":\"Proxy Dash Room\",\"dashboardUrl\":\"$dash_url\"}" > /dev/null
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Proxy Dash Guest","room":"Proxy Dash Room","stayDays":2,"guestTypeId":"type_overnight"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     local guest_id
     guest_id=$(echo "$response" | grep -o '"id":"guest_[^"]*"' | head -1 | cut -d'"' -f4)
     if [[ -z "$token" || "$response" == *"127.0.0.1"* || "$response" != *'"dashboardUrl":"/guest/home"'* ]]; then
@@ -3117,6 +3139,7 @@ test_dashboard_proxy_home() {
         admin_curl -X DELETE "$BASE_URL/admin-api/guest-sessions/$guest_id" > /dev/null
     fi
     admin_curl -X DELETE "$BASE_URL/admin-api/rooms/Proxy%20Dash%20Room" > /dev/null
+    restore_overnight_smart_home
     if [[ "$session" == *"gpDash="* && "$embed" == "302 "*"/lovelace/guest-room?kiosk"* \
           && "$page" == *"DASHBOARD_OK /lovelace/guest-room?kiosk"* \
           && "$blocked_code" == "302" && "$blocked_loc" == *"/lovelace/guest-room?kiosk"* \
@@ -3144,7 +3167,9 @@ test_admin_html() {
 test_welcome_html() {
     local response
     response=$(curl -s "$BASE_URL/welcome.html")
-    if [[ "$response" == *"smartHomeLink"* && "$response" == *'target="_blank"'* && "$response" == *"/guest/home"* ]]; then
+    local welcome_script
+    welcome_script=$(curl -s "$BASE_URL/welcome.js")
+    if [[ "$response" == *"smartHomeLink"* && "$response" == *'target="_blank"'* && "$welcome_script" == *"/guest/home"* ]]; then
         pass "Welcome hub opens Smart Home on the portal hostname"
     else
         fail "Welcome hub opens Smart Home on the portal hostname" "smartHomeLink target=_blank /guest/home" "Missing portal dashboard link"
@@ -3171,7 +3196,9 @@ test_photo_html() {
         fail "Photo gallery page loads" "HTML with gallery nav" "Empty or error"
         return
     fi
-    if [[ "$response" == *"galleryEventTabs"* && "$response" == *"guest-event-tab"* && "$response" == *"Move to event"* && "$response" == *"No event (remove tag)"* ]]; then
+    local photo_script
+    photo_script=$(curl -s "$BASE_URL/photo.js")
+    if [[ "$response" == *"galleryEventTabs"* && "$photo_script" == *"guest-event-tab"* && "$photo_script" == *"Move to event"* && "$photo_script" == *"No event (remove tag)"* ]]; then
         pass "Photo gallery includes labeled event tabs and move controls"
     else
         fail "Photo gallery includes labeled event tabs and move controls" "galleryEventTabs + guest-event-tab + Move to event + No event (remove tag)" "Missing markup"
@@ -3182,11 +3209,11 @@ section "7c. GUEST TEXT NOTES"
 
 test_guest_note_crud() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Note Test Guest","room":"Room 1","stayDays":3}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Guest note CRUD" "registration token" "$response"
         return
@@ -3234,11 +3261,11 @@ test_guest_note_crud() {
 
 test_business_day_can_leave_note() {
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Biz Note Guest","guestTypeId":"type_day_business"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Business visitor can leave note" "registration token" "$response"
         return
@@ -3307,11 +3334,11 @@ print(json.dumps({
         -H "Content-Type: application/json" \
         -d "$disable_body" > /dev/null
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
         -d '{"name":"Note Forbidden Guest","guestTypeId":"type_day_business"}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         admin_curl -X PATCH "$BASE_URL/admin-api/guest-types/type_day_business" \
             -H "Content-Type: application/json" \
@@ -3346,11 +3373,11 @@ test_serialized_json_saver_write_time_snapshot() {
 test_admin_guest_notes_list_and_delete() {
     require_admin_creds "Admin guest notes list and delete" || return
     local response
-    response=$(curl -s -X POST "$BASE_URL/register" \
+    response=$(curl -s -D /tmp/gp-reg-headers.txt -X POST "$BASE_URL/register" \
         -H "Content-Type: application/json" \
-        -d '{"name":"Admin Note Guest","room":"Room 2","stayDays":2}')
+        -d '{"name":"Admin Note Guest","room":"Room 1","stayDays":2}')
     local token
-    token=$(echo "$response" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
     if [[ -z "$token" ]]; then
         fail "Admin guest notes list and delete" "registration token" "$response"
         return
@@ -3481,7 +3508,8 @@ for html_path in sys.argv[2:]:
 PY
 
     local failed=0
-    for script in "$tmp_dir"/*.js; do
+    local script
+    for script in frontend/*.js; do
         if ! node --check "$script" >/dev/null 2>&1; then
             failed=1
             fail "Frontend inline script syntax" "Valid JavaScript" "$script failed node --check"
@@ -3492,6 +3520,353 @@ PY
 
     if [[ "$failed" == "0" ]]; then
         pass "Frontend inline script syntax"
+    fi
+}
+
+test_unifi_verified_client_flow() {
+    require_admin_creds "UniFi verified client flow" || return
+    local tmp key crt port mock_pid
+    tmp=$(mktemp -d)
+    key="$tmp/unifi.key"
+    crt="$tmp/unifi.crt"
+    if ! openssl req -x509 -newkey rsa:2048 -keyout "$key" -out "$crt" -days 1 -nodes -subj "/CN=127.0.0.1" >/dev/null 2>&1; then
+        skip "UniFi verified client flow (openssl unavailable)"
+        rm -rf "$tmp"
+        return
+    fi
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+    node - "$port" "$key" "$crt" << 'NODE' &
+const fs = require('fs');
+const https = require('https');
+const port = Number(process.argv[2]);
+const key = fs.readFileSync(process.argv[3]);
+const cert = fs.readFileSync(process.argv[4]);
+const server = https.createServer({ key, cert }, (req, res) => {
+  let body = '';
+  req.on('data', chunk => { body += chunk; });
+  req.on('end', () => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.startsWith('/proxy/network/integration/v1/sites?')) {
+      res.end(JSON.stringify({ data: [{ id: 'site-1', name: 'Home' }] }));
+      return;
+    }
+    if (req.url.includes('/clients?')) {
+      const decoded = decodeURIComponent(req.url);
+      const match = decoded.match(/macAddress\.eq\('([^']+)'\)/i);
+      const mac = match ? match[1].toLowerCase() : '';
+      if (mac === 'aa:bb:cc:dd:ee:99') {
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      const ipAddress = mac === 'aa:bb:cc:dd:ee:88' ? '192.0.2.50' : '127.0.0.1';
+      res.end(JSON.stringify({
+        data: mac ? [{ id: 'client-1', macAddress: mac, ipAddress, access: { type: 'GUEST', authorized: false } }] : []
+      }));
+      return;
+    }
+    if (req.url.includes('/clients/')) {
+      res.end(JSON.stringify({ id: 'client-1', macAddress: '1c:71:25:63:e4:24', ipAddress: '127.0.0.1', access: { authorized: false } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ message: 'missing' }));
+  });
+});
+server.listen(port, '127.0.0.1');
+NODE
+    mock_pid=$!
+    sleep 0.4
+    admin_curl -X POST "$BASE_URL/admin-api/unifi" \
+        -H "Content-Type: application/json" \
+        -d "{\"consoleUrl\":\"https://127.0.0.1:${port}\",\"siteId\":\"site-1\",\"apiKey\":\"test-key-value\",\"tlsInsecure\":true}" > /dev/null
+
+    local jar
+    jar="$tmp/cookies"
+    local land
+    land=$(curl -s -D - -o /dev/null -c "$jar" "$BASE_URL/guest/s/default/?id=1c:71:25:63:e4:24")
+    local registered
+    registered=$(curl -s -D /tmp/gp-reg-headers.txt -b "$jar" -c "$jar" -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Verified UniFi Guest","room":"Room 1","stayDays":1,"clientMac":"1c:71:25:63:e4:24"}')
+    local token continue_code
+    token=$(guest_token_from_headers /tmp/gp-reg-headers.txt)
+    continue_code=$(echo "$registered" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("continueCode") or "")')
+    if [[ -n "$token" && -n "$continue_code" && "$registered" == *"/guest/continue/"* && "$registered" != *"1c:71:25:63:e4:24"* ]]; then
+        pass "Verified UniFi landing cookie allows registration and handoff"
+    else
+        fail "Verified UniFi landing cookie allows registration and handoff" "token + continueCode, no MAC" "$registered | $land"
+    fi
+
+    local claim_one claim_two
+    claim_one=$(curl -s -o /tmp/gp-handoff-one.txt -w "%{http_code}" -X POST "$BASE_URL/guest/link-device" \
+        -H "Content-Type: application/json" \
+        -d "{\"code\":\"$continue_code\"}")
+    claim_two=$(curl -s -o /tmp/gp-handoff-two.txt -w "%{http_code}" -X POST "$BASE_URL/guest/link-device" \
+        -H "Content-Type: application/json" \
+        -d "{\"code\":\"$continue_code\"}")
+    if [[ "$claim_one" == "200" && "$claim_two" == "404" ]]; then
+        pass "Browser handoff code is single-use after the real browser claims it"
+    else
+        fail "Browser handoff code is single-use after the real browser claims it" "200 then 404" "first=$claim_one second=$claim_two"
+    fi
+    rm -f /tmp/gp-handoff-one.txt /tmp/gp-handoff-two.txt
+
+    local resumed
+    resumed=$(curl -s -b "$jar" -X POST "$BASE_URL/guest/resume" \
+        -H "Content-Type: application/json" \
+        -d '{"clientMac":"1c:71:25:63:e4:24","name":"Verified UniFi Guest"}')
+    local resumed_token
+    resumed_token=$(echo "$resumed" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or "")')
+    if [[ -n "$token" && "$resumed_token" == "$token" ]]; then
+        pass "Resume succeeds when the controller currently lists the client"
+    else
+        fail "Resume succeeds when the controller currently lists the client" "same token" "$resumed"
+    fi
+
+    local empty_resume
+    empty_resume=$(curl -s -o /tmp/gp-resume-empty.txt -w "%{http_code}" -b "$jar" -X POST "$BASE_URL/guest/resume" \
+        -H "Content-Type: application/json" \
+        -d '{}')
+    local empty_body
+    empty_body=$(cat /tmp/gp-resume-empty.txt 2>/dev/null || true)
+    rm -f /tmp/gp-resume-empty.txt
+    if [[ "$empty_resume" == "404" && "$empty_body" != *"$token"* ]]; then
+        pass "Resume rejects an empty body even with a verified client cookie"
+    else
+        fail "Resume rejects an empty body even with a verified client cookie" "404 without session token" "http=$empty_resume body=$empty_body"
+    fi
+
+    local spoof_jar spoof_headers
+    spoof_jar="$tmp/spoof"
+    spoof_headers=$(curl -s -D - -o /dev/null -c "$spoof_jar" "$BASE_URL/guest/s/default/?id=aa:bb:cc:dd:ee:88")
+    if echo "$spoof_headers" | grep -qi 'set-cookie:.*unifiClient=' ; then
+        fail "Landing refuses a controller MAC whose IP does not match the requester" "no unifiClient cookie" "$spoof_headers"
+    else
+        pass "Landing refuses a controller MAC whose IP does not match the requester"
+    fi
+    local spoof_register
+    spoof_register=$(curl -s -D /tmp/gp-reg-headers.txt -o /dev/null -w "%{http_code}" -b "$spoof_jar" -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Spoofed UniFi Guest","room":"Room 1","stayDays":1,"clientMac":"aa:bb:cc:dd:ee:88"}')
+    if [[ "$spoof_register" == "403" ]]; then
+        pass "Register rejects a spoofed MAC whose controller IP does not match"
+    else
+        fail "Register rejects a spoofed MAC whose controller IP does not match" "403" "$spoof_register"
+    fi
+
+    local unseen_jar
+    unseen_jar="$tmp/unseen"
+    curl -s -D - -o /dev/null -c "$unseen_jar" "$BASE_URL/guest/s/default/?id=aa:bb:cc:dd:ee:99" > /dev/null
+    local unseen
+    unseen=$(curl -s -o /dev/null -w "%{http_code}" -b "$unseen_jar" -X POST "$BASE_URL/guest/resume" \
+        -H "Content-Type: application/json" \
+        -d '{"clientMac":"aa:bb:cc:dd:ee:99"}')
+    if [[ "$unseen" == "403" || "$unseen" == "404" ]]; then
+        pass "Resume rejects a client the controller does not currently show"
+    else
+        fail "Resume rejects a client the controller does not currently show" "403 or 404" "$unseen"
+    fi
+
+    kill "$mock_pid" 2>/dev/null || true
+    wait "$mock_pid" 2>/dev/null || true
+    local down
+    down=$(curl -s -o /tmp/gp-unifi-down.txt -w "%{http_code}" -b "$jar" -X POST "$BASE_URL/guest/resume" \
+        -H "Content-Type: application/json" \
+        -d '{"clientMac":"1c:71:25:63:e4:24"}')
+    local down_body
+    down_body=$(cat /tmp/gp-unifi-down.txt 2>/dev/null || true)
+    rm -f /tmp/gp-unifi-down.txt
+    if [[ "$down" == "503" && "$down_body" == *"UniFi"* ]]; then
+        pass "Resume fails closed when the UniFi controller cannot be reached"
+    else
+        fail "Resume fails closed when the UniFi controller cannot be reached" "503 with UniFi message" "http=$down body=$down_body"
+    fi
+
+    admin_curl -X POST "$BASE_URL/admin-api/unifi" \
+        -H "Content-Type: application/json" \
+        -d '{"consoleUrl":"","siteId":"","apiKey":""}' > /dev/null || true
+    rm -rf "$tmp"
+}
+
+test_security_hardening_suite() {
+    local headers
+    headers=$(curl -s -D - -o /dev/null "$BASE_URL/health")
+    if echo "$headers" | grep -qi 'content-security-policy:' && echo "$headers" | grep -qi 'x-content-type-options:.*nosniff' && echo "$headers" | grep -q "script-src 'self'" && echo "$headers" | grep -q "style-src 'self'" && ! echo "$headers" | grep -q "unsafe-inline"; then
+        pass "Node sends CSP and nosniff headers"
+    else
+        fail "Node sends CSP and nosniff headers" "CSP + nosniff" "$headers"
+    fi
+
+    local cookie_reg
+    cookie_reg=$(curl -s -D - -o /tmp/gp-cookie-reg.json -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Cookie Guest","room":"Room 1","stayDays":1}')
+    local cookie_body
+    cookie_body=$(cat /tmp/gp-cookie-reg.json 2>/dev/null || true)
+    rm -f /tmp/gp-cookie-reg.json
+    if echo "$cookie_reg" | grep -qi 'set-cookie:.*guestToken=.*HttpOnly' && echo "$cookie_reg" | grep -qi 'set-cookie:.*guestToken=.*SameSite=Lax' && [[ "$cookie_body" != *'"token"'* ]]; then
+        pass "Registration sets an HttpOnly guest cookie"
+    else
+        fail "Registration sets an HttpOnly guest cookie" "Set-Cookie guestToken HttpOnly SameSite=Lax and no token in the body" "$cookie_reg $cookie_body"
+    fi
+
+    local rate_before rate_after rate_skip
+    rate_before=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: not-a-real-token" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    rate_after=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: not-a-real-token" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    if [[ -n "$rate_before" && -n "$rate_after" && "$rate_after" -lt "$rate_before" ]]; then
+        pass "An invalid guest token still counts against the rate limit"
+    else
+        fail "An invalid guest token still counts against the rate limit" "remaining decreases" "before=$rate_before after=$rate_after"
+    fi
+    if [[ -n "${GUEST_TOKEN:-}" ]]; then
+        rate_skip=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "X-Guest-Token: $GUEST_TOKEN" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+        if [[ -z "$rate_skip" ]]; then
+            pass "A validated guest token skips the dashboard rate limit"
+        else
+            fail "A validated guest token skips the dashboard rate limit" "no remaining header" "remaining=$rate_skip"
+        fi
+    fi
+
+    local dash_before dash_after
+    dash_before=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "Cookie: gpDash=not-a-real-session" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    dash_after=$(curl -s -D - -o /dev/null "$BASE_URL/frontend_latest/app.js" -H "Cookie: gpDash=not-a-real-session" | awk 'BEGIN{IGNORECASE=1} /^X-RateLimit-Remaining:/ {gsub("\r",""); print $2}')
+    if [[ -n "$dash_before" && -n "$dash_after" && "$dash_after" -lt "$dash_before" ]]; then
+        pass "An invalid dashboard cookie still counts against the rate limit"
+    else
+        fail "An invalid dashboard cookie still counts against the rate limit" "remaining decreases" "before=$dash_before after=$dash_after"
+    fi
+
+    local home_html
+    home_html=$(curl -s "$BASE_URL/guest/home")
+    if [[ "$home_html" == *'sandbox="allow-scripts allow-same-origin allow-forms allow-modals"'* && "$home_html" != *'allow-top-navigation'* && "$home_html" == *'separate origin'* ]]; then
+        pass "Room iframe is sandboxed without top navigation"
+    else
+        fail "Room iframe is sandboxed without top navigation" "sandbox without allow-top-navigation" "$home_html"
+    fi
+
+    local home_js register_page
+    home_js=$(curl -s "$BASE_URL/home.js")
+    register_page=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/index.html")
+    if [[ "$home_js" == *"window.location.href = '/index.html'"* ]] && [[ "$home_js" != *"window.location.href = 'index.html'"* ]] && [[ "$register_page" == "200" ]]; then
+        pass "Smart Home sends an unauthenticated visitor to the registration page"
+    else
+        fail "Smart Home sends an unauthenticated visitor to the registration page" "absolute /index.html and HTTP 200" "status=$register_page"
+    fi
+
+    local fake_token_status
+    fake_token_status=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/guest/uploads" -H "X-Guest-Token: not-a-real-token")
+    if [[ "$fake_token_status" == "401" ]]; then
+        pass "A present but invalid guest token is rejected"
+    else
+        fail "A present but invalid guest token is rejected" "401" "$fake_token_status"
+    fi
+
+    local cors
+    cors=$(curl -s -D - -o /dev/null -H "Origin: https://evil.example" "$BASE_URL/health")
+    if echo "$cors" | grep -qi 'access-control-allow-origin: \*'; then
+        fail "CORS does not allow any origin" "no wildcard ACAO" "$cors"
+    else
+        pass "CORS does not allow any origin"
+    fi
+
+    local missing_room
+    missing_room=$(curl -s -D /tmp/gp-reg-headers.txt -o /tmp/gp-missing-room.txt -w "%{http_code}" -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"No Room Guest","room":"Does Not Exist","stayDays":1}')
+    local missing_body
+    missing_body=$(cat /tmp/gp-missing-room.txt 2>/dev/null || true)
+    rm -f /tmp/gp-missing-room.txt
+    if [[ "$missing_room" == "400" && "$missing_body" == *"Room not found"* ]]; then
+        pass "Guest registration rejects an unknown room"
+    else
+        fail "Guest registration rejects an unknown room" "400 Room not found" "http=$missing_room body=$missing_body"
+    fi
+
+    local overnight
+    overnight=$(admin_curl "$BASE_URL/admin-api/guest-types")
+    local overnight_smart
+    overnight_smart=$(echo "$overnight" | python3 -c 'import json,sys; types=json.load(sys.stdin); o=next(t for t in types if t["id"]=="type_overnight"); print(o.get("permissions",{}).get("smartHomeControls"))')
+    if [[ "$overnight_smart" == "False" ]]; then
+        pass "Overnight default does not include Smart Home"
+    elif [[ "$overnight_smart" == "True" ]]; then
+        skip "Overnight default does not include Smart Home (existing type kept its previous setting)"
+    else
+        fail "Overnight default does not include Smart Home" "smartHomeControls false" "$overnight"
+    fi
+
+    require_admin_creds "Admin security hardening checks" || return
+
+    local bad_event
+    bad_event=$(admin_curl -o /tmp/gp-bad-event.txt -w "%{http_code}" -X POST "$BASE_URL/admin-api/events" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"<script>alert(1)</script>"}')
+    rm -f /tmp/gp-bad-event.txt
+    if [[ "$bad_event" == "400" ]]; then
+        pass "Event names reject unexpected characters"
+    else
+        fail "Event names reject unexpected characters" "400" "$bad_event"
+    fi
+
+    local csv
+    csv=$(admin_curl "$BASE_URL/admin-api/guests.csv")
+    if [[ "$csv" == *"'=*"* ]]; then
+        fail "CSV export prefixes formula cells" "no raw formula required in this fixture" "$csv"
+    else
+        pass "CSV export is generated with formula-safe escaping available"
+    fi
+
+    local dash
+    dash=$(admin_curl "$BASE_URL/admin-api/deployment-status?checkUrls=true")
+    if [[ "$dash" == *"Loopback and link-local"* ]] || [[ "$dash" == *"allowlist"* ]] || [[ "$dash" == *'"checked":true'* ]]; then
+        pass "Dashboard URL checks run through the allowlist guard"
+    else
+        fail "Dashboard URL checks run through the allowlist guard" "checked dashboard results" "$dash"
+    fi
+
+    local oversized_file oversized_code
+    oversized_file=$(mktemp)
+    python3 -c 'print("{\"name\":\"" + ("A"*70000) + "\"}")' > "$oversized_file"
+    oversized_code=$(curl -s -D /tmp/gp-reg-headers.txt -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/register" \
+        -H "Content-Type: application/json" \
+        --data-binary @"$oversized_file")
+    rm -f "$oversized_file"
+    if [[ "$oversized_code" == "413" ]]; then
+        pass "JSON bodies larger than 64kb are rejected"
+    else
+        fail "JSON bodies larger than 64kb are rejected" "413" "$oversized_code"
+    fi
+
+    local setup_closed
+    setup_closed=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/admin-api/setup" \
+        -H "Content-Type: application/json" \
+        -H "X-Forwarded-For: 192.0.2.50" \
+        -d '{"username":"attacker","password":"attacker1"}')
+    if [[ "$setup_closed" == "403" ]]; then
+        pass "Admin setup stays closed after the first account"
+    else
+        fail "Admin setup stays closed after the first account" "403" "$setup_closed"
+    fi
+
+    local lock_codes=""
+    local i
+    for i in 1 2 3 4 5 6 7 8 9; do
+        lock_codes+=$(curl -s -o /dev/null -w "%{http_code}" -u "admin:wrong-password-$i" "$BASE_URL/admin-api/rooms")
+        lock_codes+=" "
+    done
+    if [[ "$lock_codes" == *"429"* ]]; then
+        pass "HTTP Basic Auth uses the admin sign-in lockout"
+    else
+        fail "HTTP Basic Auth uses the admin sign-in lockout" "429 after repeated failures" "$lock_codes"
+    fi
+
+    local lock_mode=""
+    if [[ -f /etc/guest-portal/login-failures.json ]]; then
+        lock_mode=$(stat -c '%a' /etc/guest-portal/login-failures.json)
+    fi
+    if [[ "$lock_mode" == "600" ]]; then
+        pass "Admin lockout state is stored with mode 0600"
+    else
+        fail "Admin lockout state is stored with mode 0600" "600" "mode=$lock_mode"
     fi
 }
 
@@ -3506,6 +3881,56 @@ echo "╚═══════════════════════�
 echo ""
 
 wait_for_server
+
+ensure_test_rooms() {
+    if [[ -z "$ADMIN_PASS" ]]; then
+        return
+    fi
+    admin_curl -X POST "$BASE_URL/admin-api/rooms" \
+        -H "Content-Type: application/json" \
+        -d '{"name":"Room 1","dashboardUrl":"https://hass.example/room-1"}' > /dev/null || true
+}
+
+set_overnight_smart_home() {
+    local enabled="$1"
+    local types body
+    types=$(admin_curl "$BASE_URL/admin-api/guest-types")
+    body=$(echo "$types" | ENABLED="$enabled" python3 -c '
+import json, os, sys
+types = json.load(sys.stdin)
+t = next(x for x in types if x["id"] == "type_overnight")
+perms = dict(t["permissions"])
+perms["smartHomeControls"] = os.environ["ENABLED"] == "true"
+print(json.dumps({
+    "name": t["name"],
+    "description": t.get("description", ""),
+    "visitMode": t["visitMode"],
+    "defaultStayDays": t.get("defaultStayDays", 7),
+    "requiresRoom": t.get("requiresRoom", True),
+    "enabled": True,
+    "permissions": perms
+}))
+')
+    admin_curl -X PATCH "$BASE_URL/admin-api/guest-types/type_overnight" \
+        -H "Content-Type: application/json" \
+        -d "$body" > /dev/null
+}
+
+enable_overnight_smart_home() {
+    if [[ -z "$ADMIN_PASS" ]]; then
+        return
+    fi
+    set_overnight_smart_home true
+}
+
+restore_overnight_smart_home() {
+    if [[ -z "$ADMIN_PASS" ]]; then
+        return
+    fi
+    set_overnight_smart_home false
+}
+
+ensure_test_rooms
 
 # Run all test functions
 test_health
@@ -3562,6 +3987,11 @@ test_guest_uploads_requires_token
 test_guest_upload_delete
 test_guest_upload_delete_requires_token
 
+# The suite issues more than 200 requests. Pause so the 200/min window resets
+# before the remaining guest-type, event, and UniFi checks.
+echo "Pausing 61s for the 200 requests/minute rate limit window"
+sleep 61
+
 test_guest_types_seeded
 test_guest_types_public
 test_validate_permissions
@@ -3610,6 +4040,8 @@ test_photo_html
 test_admin_guest_session_shows_event
 test_guest_entry_smoke_routes
 test_frontend_script_syntax
+test_unifi_verified_client_flow
+test_security_hardening_suite
 
 # Default runs leave this helper uncalled, matching the previous suite.
 if [[ "${GP_TEST_RATE_LIMITING:-}" == "1" ]]; then

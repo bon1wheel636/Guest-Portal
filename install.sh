@@ -1,182 +1,193 @@
 #!/usr/bin/env bash
-# Guest Portal Proxmox installer bootstrap
-# No git required on the Proxmox host.
+# Guest Portal Proxmox installer bootstrap.
+# No git is required on the Proxmox host.
 #
-# Run this from a clean root shell. Do not export BASH_ENV or ENV.
+#   curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh | bash
 #
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+# Or download, verify, then run:
+#   curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+#   echo "<sha256>  install.sh" | sha256sum -c -
+#   bash install.sh
 #
-# Pin a branch:
-#   bash install.sh --branch main
+# The bootstrap downloads one pinned release tarball, checks its SHA-256,
+# then runs the extracted setup.sh. It does not re-exec itself.
 #
-# setup.sh sources scripts/lib/readout.sh. This bootstrap downloads
-# setup.sh, the helper, and MANIFEST.md from the same ref, then checks
-# each file's SHA-256 against that manifest before running setup.sh.
-# A mismatch or a missing manifest entry aborts. Unverified remote code
-# is not executed.
+# The caller environment is assumed trusted. A root shell that already sets
+# BASH_ENV can run code before this script starts. The unset, absolute paths,
+# and builtins below are defense-in-depth only. An imported function named
+# builtin can stop the unset loop from converging; the loop then stops after
+# a fixed number of names and exits nonzero.
 
-# Re-exec once with a minimal environment so BASH_ENV, imported functions,
-# and an inherited PATH cannot run ahead of the checks below.
-if [[ -z "${GP_INSTALLER_CLEAN:-}" ]]; then
-  _gp_src="${BASH_SOURCE[0]:-}"
-  if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
-    case "$_gp_src" in
-      /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
-      *)
-        _gp_env=(
-          PATH=/usr/sbin:/usr/bin:/sbin:/bin
-          HOME="${HOME:-/root}"
-          TERM="${TERM:-dumb}"
-          LANG="${LANG:-C.UTF-8}"
-          USER="${USER:-root}"
-          GP_INSTALLER_CLEAN=1
-        )
-        [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
-        [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
-        [[ -n "${GUEST_PORTAL_RAW_BASE+x}" ]] && _gp_env+=("GUEST_PORTAL_RAW_BASE=${GUEST_PORTAL_RAW_BASE}")
-        [[ -n "${GUEST_PORTAL_INSTALL_TEST+x}" ]] && _gp_env+=("GUEST_PORTAL_INSTALL_TEST=${GUEST_PORTAL_INSTALL_TEST}")
-        [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
-        [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
-        # Brackets are literal here. A backslash-escaped ] ends the class in bash.
-        _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
-        for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
-          if [[ -n "${!_gp_proxy+x}" ]]; then
-            _gp_proxy_val="${!_gp_proxy}"
-            if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
-              && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
-              _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
-            fi
-          fi
-        done
-        exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_src" "$@"
-        ;;
-    esac
+# Drop imported functions and aliases before any other command. Readonly
+# functions cannot be removed; that case is outside this script's control.
+gp_fn=""
+gp_clear_n=0
+gp_clear_max=4096
+while IFS= builtin read -r gp_fn; do
+  gp_clear_n=$((gp_clear_n + 1))
+  if (( gp_clear_n > gp_clear_max )); then
+    /usr/bin/printf '%s\n' "Error: imported functions could not be cleared. Refusing to continue." >&2
+    builtin exit 1
+    # Reached only when an imported builtin function swallowed the exit.
+    # shellcheck disable=SC2317
+    /bin/kill -TERM "$$"
   fi
-fi
+  [[ -n "${gp_fn}" ]] || continue
+  builtin unset -f "${gp_fn}" 2>/dev/null || true
+done < <(builtin compgen -A function)
+\unalias -a 2>/dev/null || true
 
-unset BASH_ENV ENV
+# The brace group is parsed completely before any command runs, so
+# curl | bash cannot execute unread script text or later terminal input.
+{
+builtin set -euo pipefail
+builtin unset BASH_ENV ENV
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
-set -euo pipefail
+# Keep proxy settings only when they match the same character check setup.sh uses.
+# Invalid values are dropped before curl runs, and they are not passed to setup.
+gp_setup_env=(
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  HOME="${HOME:-/root}"
+  TERM="${TERM:-dumb}"
+)
+gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
+for gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+  if [[ -n "${!gp_proxy+x}" ]]; then
+    gp_proxy_val="${!gp_proxy}"
+    if [[ "${gp_proxy_val}" != *[$'\001'-$'\037'$'\177']* ]] \
+      && [[ "${gp_proxy_val}" =~ ${gp_proxy_re} ]]; then
+      gp_setup_env+=("${gp_proxy}=${gp_proxy_val}")
+    else
+      builtin printf '%s\n' "Warning: ignoring ${gp_proxy}; the value is not a plain proxy setting." >&2
+      builtin unset "${gp_proxy}"
+    fi
+  fi
+done
 
-REPO="${GUEST_PORTAL_REPO:-bon1wheel636/guest-portal}"
-BRANCH="${GUEST_PORTAL_BRANCH:-main}"
-RAW_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
-BRANCH_FLAG=0
+# Pinned release asset. Update the URL and SHA-256 together when the tarball changes.
+# The release must upload this exact file, built by scripts/build-release-tarball.sh.
+GP_RELEASE_TAG="v1.5.0"
+GP_TARBALL_URL="https://github.com/bon1wheel636/Guest-Portal/releases/download/${GP_RELEASE_TAG}/Guest-Portal-${GP_RELEASE_TAG}.tar.gz"
+GP_TARBALL_SHA256="ad43420f1d95134f60fc7b98f4c54dd843c92540fd6b2aa9761e8841f3027d66"
 
-if [[ "${1:-}" == "--branch" && -n "${2:-}" ]]; then
-  BRANCH="$2"
-  BRANCH_FLAG=1
-  RAW_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
-  shift 2
-fi
+gp_workdir=""
 
-# An override is for tests only. Production always uses the GitHub HTTPS base.
-# --branch and the override cannot be combined: the override replaces the base.
-if [[ -n "${GUEST_PORTAL_RAW_BASE:-}" ]]; then
+# Tests may point at a local fixture tarball. Production refuses that path
+# unless the test flag is set. The flag alone does not change the pin.
+if [[ -n "${GP_INSTALL_TARBALL:-}" || -n "${GP_INSTALL_TARBALL_SHA256:-}" ]]; then
   if [[ "${GUEST_PORTAL_INSTALL_TEST:-}" != "1" ]]; then
-    echo "Refusing GUEST_PORTAL_RAW_BASE. The bootstrap downloads only from https://raw.githubusercontent.com." >&2
-    exit 1
+    builtin printf '%s\n' "Refusing GP_INSTALL_TARBALL without GUEST_PORTAL_INSTALL_TEST=1." >&2
+    builtin exit 1
   fi
-  if [[ "$BRANCH_FLAG" == "1" || -n "${GUEST_PORTAL_BRANCH:-}" ]]; then
-    echo "Refusing GUEST_PORTAL_RAW_BASE together with --branch or GUEST_PORTAL_BRANCH." >&2
-    exit 1
+  if [[ -z "${GP_INSTALL_TARBALL:-}" || -z "${GP_INSTALL_TARBALL_SHA256:-}" ]]; then
+    builtin printf '%s\n' "Refusing a test tarball without both GP_INSTALL_TARBALL and GP_INSTALL_TARBALL_SHA256." >&2
+    builtin exit 1
   fi
-  case "${GUEST_PORTAL_RAW_BASE}" in
-    https://raw.githubusercontent.com|https://raw.githubusercontent.com/*) ;;
+  case "${GP_INSTALL_TARBALL}" in
+    /*) ;;
     *)
-      echo "Refusing GUEST_PORTAL_RAW_BASE: only https://raw.githubusercontent.com is allowed." >&2
-      exit 1
+      builtin printf '%s\n' "Refusing GP_INSTALL_TARBALL: the test fixture must be an absolute path." >&2
+      builtin exit 1
       ;;
   esac
-  RAW_BASE="${GUEST_PORTAL_RAW_BASE}"
+  if [[ ! -f "${GP_INSTALL_TARBALL}" || -L "${GP_INSTALL_TARBALL}" ]]; then
+    builtin printf '%s\n' "Refusing GP_INSTALL_TARBALL: the test fixture is not a regular file." >&2
+    builtin exit 1
+  fi
+  GP_TARBALL_URL=""
+  GP_TARBALL_SHA256="${GP_INSTALL_TARBALL_SHA256}"
 fi
 
-if [[ -n "${GUEST_PORTAL_TEST_DIR:-}" && "${GUEST_PORTAL_INSTALL_TEST:-}" != "1" ]]; then
-  echo "Refusing GUEST_PORTAL_TEST_DIR without GUEST_PORTAL_INSTALL_TEST=1." >&2
-  exit 1
+if [[ ! "${GP_TARBALL_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  builtin printf '%s\n' "Error: the pinned release SHA-256 is missing. Refusing to download." >&2
+  builtin exit 1
 fi
 
-if [[ ! -x /usr/bin/curl && ! -x /bin/curl ]]; then
-  echo "Error: curl is required on the Proxmox host." >&2
-  exit 1
+if [[ -n "${GP_TARBALL_URL}" && ! -x /usr/bin/curl ]]; then
+  builtin printf '%s\n' "Error: curl is required on the Proxmox host." >&2
+  builtin exit 1
 fi
 
-gp_curl() {
-  if [[ -x /usr/bin/curl ]]; then
-    /usr/bin/curl "$@"
-  else
-    /bin/curl "$@"
-  fi
-}
+# Install cleanup before mktemp. The directory is visible as soon as it is
+# created, and a signal in that gap must not leave it behind.
+trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""' EXIT
+trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""; builtin exit 130' INT
+trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""; builtin exit 143' TERM
+gp_workdir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+/usr/bin/chmod 700 "${gp_workdir}"
 
-# SHA-256 of one file, first field only. Absolute tool path, compared in bash.
-gp_sha256() {
-  local out=""
-  out="$(/usr/bin/sha256sum -- "$1")"
-  printf '%s' "${out%% *}"
-}
-
-# Read one path's hash from MANIFEST.md without awk.
-manifest_sha256() {
-  local manifest="$1"
-  local relpath="$2"
-  local line="" rest="" hash=""
-  local prefix="| \`${relpath}\` |"
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == "$prefix"* ]]; then
-      rest="${line##*| \`}"
-      hash="${rest%%\`*}"
-      printf '%s' "$hash"
-      return 0
-    fi
-  done < "$manifest"
-  return 0
-}
-
-verify_download() {
-  local file="$1"
-  local relpath="$2"
-  local manifest="$3"
-  local expect="" got=""
-  expect="$(manifest_sha256 "$manifest" "$relpath")"
-  got="$(gp_sha256 "$file")"
-  if [[ -z "$expect" ]]; then
-    echo "Refusing ${relpath}: missing from MANIFEST.md at ${RAW_BASE}" >&2
-    exit 1
-  fi
-  if [[ "$got" != "$expect" ]]; then
-    echo "Refusing ${relpath}: SHA-256 does not match MANIFEST.md at ${RAW_BASE}" >&2
-    exit 1
-  fi
-}
-
-WORKDIR="$(/usr/bin/mktemp -d)"
-cleanup() {
-  /bin/rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-
-/bin/mkdir -p "${WORKDIR}/scripts/lib"
-
-if [[ -n "${GUEST_PORTAL_TEST_DIR:-}" ]]; then
-  # Local files for the readout tests. Still hashed against that tree's manifest.
-  RAW_BASE="test-dir"
-  /bin/cp -- "${GUEST_PORTAL_TEST_DIR}/MANIFEST.md" "${WORKDIR}/MANIFEST.md"
-  /bin/cp -- "${GUEST_PORTAL_TEST_DIR}/setup.sh" "${WORKDIR}/setup.sh"
-  /bin/cp -- "${GUEST_PORTAL_TEST_DIR}/scripts/lib/readout.sh" "${WORKDIR}/scripts/lib/readout.sh"
+gp_tarball="${gp_workdir}/release.tar.gz"
+if [[ -n "${GP_INSTALL_TARBALL:-}" && "${GUEST_PORTAL_INSTALL_TEST:-}" == "1" ]]; then
+  /usr/bin/cp -- "${GP_INSTALL_TARBALL}" "${gp_tarball}"
 else
-  gp_curl -fsSL "${RAW_BASE}/MANIFEST.md" -o "${WORKDIR}/MANIFEST.md"
-  gp_curl -fsSL "${RAW_BASE}/setup.sh" -o "${WORKDIR}/setup.sh"
-  gp_curl -fsSL "${RAW_BASE}/scripts/lib/readout.sh" -o "${WORKDIR}/scripts/lib/readout.sh"
+  /usr/bin/curl -fsSL "${GP_TARBALL_URL}" -o "${gp_tarball}"
 fi
 
-verify_download "${WORKDIR}/setup.sh" "setup.sh" "${WORKDIR}/MANIFEST.md"
-verify_download "${WORKDIR}/scripts/lib/readout.sh" "scripts/lib/readout.sh" "${WORKDIR}/MANIFEST.md"
+gp_hash_line="$(/usr/bin/sha256sum -- "${gp_tarball}")"
+gp_got_hash="${gp_hash_line%% *}"
+# Setup runs only inside the matching branch. A refusal cannot fall through
+# to the launch, even if exit does not stop the shell.
+if [[ "${gp_got_hash}" == "${GP_TARBALL_SHA256}" ]]; then
+  # List members only after the hash matches. Refuse absolute paths and "..".
+  # The scan stops after a fixed number of members.
+  gp_member=""
+  gp_members=0
+  gp_member_max=4096
+  /usr/bin/tar -tzf "${gp_tarball}" > "${gp_workdir}/members.txt"
+  while IFS= builtin read -r gp_member || [[ -n "${gp_member}" ]]; do
+    gp_members=$((gp_members + 1))
+    if (( gp_members > gp_member_max )); then
+      builtin printf '%s\n' "Error: release tarball lists too many members. Refusing to extract." >&2
+      builtin exit 1
+    fi
+    [[ -n "${gp_member}" ]] || continue
+    case "${gp_member}" in
+      /*|..|../*|*/../*|*/..)
+        builtin printf '%s\n' "Error: release tarball contains an unsafe path. Refusing to extract." >&2
+        builtin exit 1
+        ;;
+    esac
+  done < "${gp_workdir}/members.txt"
 
-# Hash again immediately before bash runs the downloaded script.
-verify_download "${WORKDIR}/setup.sh" "setup.sh" "${WORKDIR}/MANIFEST.md"
-verify_download "${WORKDIR}/scripts/lib/readout.sh" "scripts/lib/readout.sh" "${WORKDIR}/MANIFEST.md"
+  /usr/bin/mkdir -m 700 "${gp_workdir}/src"
+  /usr/bin/tar -xzf "${gp_tarball}" -C "${gp_workdir}/src" --no-same-owner
 
-/bin/bash "${WORKDIR}/setup.sh" "$@"
+  gp_setup=""
+  if [[ -f "${gp_workdir}/src/setup.sh" && ! -L "${gp_workdir}/src/setup.sh" ]]; then
+    gp_setup="${gp_workdir}/src/setup.sh"
+  else
+    for gp_candidate in "${gp_workdir}/src"/*/setup.sh; do
+      if [[ -f "${gp_candidate}" && ! -L "${gp_candidate}" ]]; then
+        if [[ -n "${gp_setup}" ]]; then
+          builtin printf '%s\n' "Error: release tarball contains more than one setup.sh. Refusing to run it." >&2
+          builtin exit 1
+        fi
+        gp_setup="${gp_candidate}"
+      fi
+    done
+  fi
+  if [[ -z "${gp_setup}" ]]; then
+    builtin printf '%s\n' "Error: release tarball does not contain setup.sh." >&2
+    builtin exit 1
+  fi
+
+  # setup.sh reads prompts from /dev/tty. stdin is closed so leftover pipe
+  # bytes, including unread curl | bash input, cannot become answers.
+  # env -i drops BASH_ENV, ENV, and exported functions.
+  gp_rc=0
+  /usr/bin/env -i "${gp_setup_env[@]}" \
+    /usr/bin/bash --noprofile --norc "${gp_setup}" "$@" </dev/null || gp_rc=$?
+
+  if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then
+    /usr/bin/rm -rf -- "${gp_workdir}"
+  fi
+  gp_workdir=""
+  trap - EXIT INT TERM
+  builtin exit "${gp_rc}"
+else
+  builtin printf '%s\n' "Error: release tarball SHA-256 does not match the pinned hash. Refusing to extract." >&2
+  builtin exit 1
+fi
+}

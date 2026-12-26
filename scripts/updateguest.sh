@@ -16,7 +16,7 @@ APP_USER="guestportal"
 APP_GROUP="guestportal"
 LEGACY_DIR="/root/guest-portal"
 SERVICE_NAME="guest-portal"
-GUEST_PORTAL_VERSION="1.4.3"
+GUEST_PORTAL_VERSION="1.5.0"
 # Directory containing this script. /usr/local/bin when the command is installed,
 # scripts/ when it is run from a checkout.
 GP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +25,7 @@ CONFIG_DIR="${CONFIG_DIR:-/etc/guest-portal}"
 DRY_RUN=false
 NO_RESTART=false
 ASSUME_YES=false
+TRUSTED_PROXY_ARG=""
 
 usage() {
   cat <<'EOF'
@@ -48,6 +49,8 @@ Commands:
 Update options:
   --dry-run      Show planned steps without making changes
   --no-restart   Do not restart the service
+  --trusted-proxy <ip/cidr>
+                 Set trustedProxy when an upgraded config has not set it
   -y, --yes      Skip the confirmation prompt
 
 Admin:
@@ -81,6 +84,8 @@ Usage: updateguest update [options]
 Options:
   --dry-run      Show planned steps without making changes
   --no-restart   Update code and dependencies but do not restart the service
+  --trusted-proxy <ip/cidr>
+                 Set trustedProxy when an upgraded config has not set it
   -y, --yes      Skip confirmation prompt
   -h, --help     Show this help
 EOF
@@ -219,6 +224,17 @@ gp_read_package_version() {
   ver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "${dir}/package.json" | head -n 1 || true)"
   [[ -n "$ver" ]] || return 1
   printf '%s' "$ver"
+}
+
+gp_warn_legacy_listen_host() {
+  local config="/etc/guest-portal/config.json"
+  [[ -f "$config" ]] || return 0
+  if node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c && typeof c.listenHost==="string" && c.listenHost.trim() ? 0 : 1)' "$config"; then
+    return 0
+  fi
+  log "This upgraded install has no listenHost, so Guest Portal is still listening on every interface."
+  log "Set listenHost in /etc/guest-portal/config.json to the portal address (example 192.0.2.10), set trustedProxy to the reverse proxy address, then restart guest-portal."
+  log "Allow TCP 3000 only from the reverse proxy. Example: ufw allow from 192.0.2.8 to any port 3000 proto tcp"
 }
 
 gp_print_version() {
@@ -445,8 +461,20 @@ gp_write_file_nofollow() {
 
 # settings.local is root-owned under /var/lib/guest-portal. Never chmod or
 # chown a copy that still sits in the service-owned checkout.
+gp_secure_config_permissions() {
+  mkdir -p "${CONFIG_DIR}"
+  chmod 700 "${CONFIG_DIR}" 2>/dev/null || true
+  local name
+  for name in config.json storage.json sessions.json guest-tokens.json admin-sessions.json login-failures.json setup-token cookie-secret .smbcredentials; do
+    if [[ -f "${CONFIG_DIR}/${name}" && ! -L "${CONFIG_DIR}/${name}" ]]; then
+      chmod 600 "${CONFIG_DIR}/${name}" 2>/dev/null || true
+    fi
+  done
+}
+
 gp_chown_app_tree() {
   chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  gp_secure_config_permissions
   gp_migrate_checkout_settings "${APP_PATH}" || true
   gp_migrate_checkout_settings "${LEGACY_DIR}" || true
 }
@@ -1472,8 +1500,37 @@ require_app() {
   fi
 }
 
+# Open /dev/tty only in a subshell, so a failed open cannot replace stdin.
+gp_tty_can_open() {
+  ( exec 3</dev/tty ) 2>/dev/null
+}
+
+# Read one prompt from /dev/tty. stdin is not used.
+gp_read_tty() {
+  local __gp_var="$1"
+  local __gp_silent="${2:-0}"
+  local __gp_prompt="${3:-}"
+  local __gp_line=""
+  if ! gp_tty_can_open; then
+    printf -v "$__gp_var" '%s' ""
+    return 1
+  fi
+  if [[ "$__gp_silent" == 1 ]]; then
+    if ! IFS= read -r -s -p "$__gp_prompt" __gp_line </dev/tty; then
+      printf -v "$__gp_var" '%s' ""
+      return 1
+    fi
+  else
+    if ! IFS= read -r -p "$__gp_prompt" __gp_line </dev/tty; then
+      printf -v "$__gp_var" '%s' ""
+      return 1
+    fi
+  fi
+  printf -v "$__gp_var" '%s' "$__gp_line"
+}
+
 require_terminal() {
-  if [[ -t 0 ]]; then
+  if gp_tty_can_open; then
     return 0
   fi
   log "This action needs a terminal."
@@ -1485,6 +1542,128 @@ reset_action_flags() {
   DRY_RUN=false
   NO_RESTART=false
   ASSUME_YES=false
+  TRUSTED_PROXY_ARG=""
+}
+
+# Accept one or more IPv4/IPv6 addresses or CIDRs. The rules live in
+# security-helpers.js so setup, updateguest, and the server agree.
+gp_normalize_trusted_proxy() {
+  local raw="$1"
+  local helper=""
+  if [[ -n "${APP_PATH:-}" && -f "${APP_PATH}/security-helpers.js" ]]; then
+    helper="${APP_PATH}/security-helpers.js"
+  else
+    helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/security-helpers.js"
+  fi
+  TRUSTED_PROXY_RAW="$raw" TRUSTED_PROXY_HELPER="$helper" node -e '
+    const { normalizeTrustedProxy } = require(process.env.TRUSTED_PROXY_HELPER);
+    const result = normalizeTrustedProxy(process.env.TRUSTED_PROXY_RAW || "");
+    if (!result.ok) {
+      process.stderr.write(result.error + "\n");
+      process.exit(1);
+    }
+    process.stdout.write(result.value);
+  '
+}
+
+gp_trusted_proxy_is_set() {
+  local path
+  path="$(config_file)"
+  [[ -f "$path" ]] || return 1
+  CONFIG_FILE="$path" node -e '
+    const fs = require("fs");
+    const config = JSON.parse(fs.readFileSync(process.env.CONFIG_FILE, "utf8"));
+    const value = config && typeof config.trustedProxy === "string" ? config.trustedProxy.trim() : "";
+    process.exit(value ? 0 : 1);
+  '
+}
+
+gp_save_trusted_proxy() {
+  local value="$1"
+  local path json
+  path="$(config_file)"
+  if [[ -L "$path" || -L "${CONFIG_DIR}" ]]; then
+    log "Refusing to write ${path}: the path or its parent is a symlink."
+    return 1
+  fi
+  json="$(CONFIG_FILE="$path" TRUSTED_PROXY="$value" node -e '
+    const fs = require("fs");
+    const path = process.env.CONFIG_FILE;
+    const st = fs.lstatSync(path);
+    if (st.isSymbolicLink()) process.exit(2);
+    const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const config = JSON.parse(fs.readFileSync(fd, "utf8"));
+    fs.closeSync(fd);
+    config.trustedProxy = process.env.TRUSTED_PROXY;
+    process.stdout.write(JSON.stringify(config, null, 2) + "\n");
+  ')" || return 1
+  printf '%s' "$json" | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
+}
+
+gp_warn_trusted_proxy_loopback() {
+  log "trustedProxy is not set, so Guest Portal trusts only loopback."
+  log "Behind a reverse proxy on another host, admin access from the LAN may be locked out because every client looks like the proxy, rate limits apply to the proxy as one client, and Secure cookies or HTTPS detection may break."
+  log "Set it later with: updateguest update --trusted-proxy <ip/cidr>"
+  log "Or set trustedProxy in /etc/guest-portal/config.json to the proxy address or CIDR, then restart guest-portal."
+}
+
+gp_configure_trusted_proxy() {
+  if gp_trusted_proxy_is_set; then
+    return 0
+  fi
+  if [[ ! -f "$(config_file)" ]]; then
+    return 0
+  fi
+
+  local normalized=""
+  if [[ -n "${TRUSTED_PROXY_ARG}" ]]; then
+    if ! normalized="$(gp_normalize_trusted_proxy "$TRUSTED_PROXY_ARG")"; then
+      log "Error: --trusted-proxy was refused."
+      return 1
+    fi
+    gp_save_trusted_proxy "$normalized"
+    log "Saved trustedProxy ${normalized}."
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "Dry run: trustedProxy is not set. An update would ask for the reverse proxy address, or keep loopback-only."
+    return 0
+  fi
+
+  if [[ "$ASSUME_YES" == "true" ]] || ! gp_tty_can_open; then
+    gp_warn_trusted_proxy_loopback
+    return 0
+  fi
+
+  log "A reverse proxy on another host must be listed in trustedProxy so the client IP and HTTPS detection work."
+  log "Enter the proxy IP or CIDR. Separate more than one with commas. Leave empty or type skip to keep loopback-only."
+  local answer=""
+  local tries=0
+  while true; do
+    answer=""
+    if ! gp_read_tty answer 0 "trustedProxy: "; then
+      log "No proxy address was entered. Leaving trustedProxy loopback-only."
+      gp_warn_trusted_proxy_loopback
+      return 0
+    fi
+    if [[ -z "${answer// }" || "${answer,,}" == "skip" ]]; then
+      gp_warn_trusted_proxy_loopback
+      return 0
+    fi
+    if normalized="$(gp_normalize_trusted_proxy "$answer")"; then
+      gp_save_trusted_proxy "$normalized"
+      log "Saved trustedProxy ${normalized}. Restart guest-portal if this update does not restart it."
+      return 0
+    fi
+    tries=$((tries + 1))
+    if [[ "$tries" -ge 5 ]]; then
+      log "That value was refused too many times. Leaving trustedProxy loopback-only."
+      gp_warn_trusted_proxy_loopback
+      return 0
+    fi
+    log "That value was refused. Use an IPv4 or IPv6 address or CIDR, not a catch-all."
+  done
 }
 
 confirm_action() {
@@ -1493,8 +1672,8 @@ confirm_action() {
     return 0
   fi
   require_terminal
-  local confirm
-  read -r -p "${prompt} [y/N] " confirm
+  local confirm=""
+  gp_read_tty confirm 0 "${prompt} [y/N] " || true
   [[ "${confirm,,}" == "y" ]]
 }
 
@@ -1560,7 +1739,7 @@ write_admin_account() {
     if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
     process.stdout.write(JSON.stringify(config, null, 2) + "\n");
   ')" || return 1
-  printf '%s' "$json" | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
+  printf '%s' "$json" | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
 }
 
 clear_admin_sessions() {
@@ -1570,7 +1749,7 @@ clear_admin_sessions() {
     log "Refusing to write ${path}: the path or its parent is a symlink."
     return 1
   fi
-  printf '%s\n' '{}' | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
+  printf '%s\n' '{}' | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
 }
 
 hash_admin_password() {
@@ -1592,7 +1771,7 @@ hash_admin_password() {
     # Single quotes keep the remote env expansions for the service-user shell.
     # shellcheck disable=SC2016
     ADMIN_PASS="$password" APP_PATH="$APP_PATH" NODE_BIN="$node_bin" run_as_app_user \
-      'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 10).then(function (h) { process.stdout.write(h); })"'
+      'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 12).then(function (h) { process.stdout.write(h); })"'
   )"
   if [[ ! "$hash" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
     log "Error: password hash was refused."
@@ -1614,20 +1793,23 @@ prompt_new_admin_account() {
   else
     log "No admin user is saved."
   fi
-  read -r -p "New username [${current:-admin}]: " username
+  username=""
+  gp_read_tty username 0 "New username [${current:-admin}]: " || true
   username="${username:-${current:-admin}}"
   if ! valid_admin_username "$username"; then
     log "Username must be 3-50 letters, numbers, underscores, or hyphens."
     return 1
   fi
   while true; do
-    read -r -s -p "New password: " password
+    password=""
+    gp_read_tty password 1 "New password: " || true
     printf '\n'
-    if [[ "${#password}" -lt 8 ]]; then
-      log "Password must be at least 8 characters."
+    if [[ "${#password}" -lt 12 ]]; then
+      log "Password must be at least 12 characters."
       continue
     fi
-    read -r -s -p "Confirm password: " confirm
+    confirm=""
+    gp_read_tty confirm 1 "Confirm password: " || true
     printf '\n'
     if [[ "$password" == "$confirm" ]]; then
       break
@@ -1670,6 +1852,15 @@ run_update() {
     case "$1" in
       --dry-run) DRY_RUN=true; shift ;;
       --no-restart) NO_RESTART=true; shift ;;
+      --trusted-proxy)
+        if [[ -z "${2:-}" ]]; then
+          log "Error: --trusted-proxy needs an IP or CIDR."
+          update_usage
+          return 1
+        fi
+        TRUSTED_PROXY_ARG="$2"
+        shift 2
+        ;;
       -y|--yes) ASSUME_YES=true; shift ;;
       -h|--help) update_usage; return 0 ;;
       *)
@@ -1737,6 +1928,13 @@ run_update() {
   fi
   fi
 
+  if [[ "$skip_code_update" -eq 0 ]]; then
+    if ! gp_configure_trusted_proxy; then
+      log "Error: trustedProxy was not saved."
+      return 1
+    fi
+  fi
+
   if [[ "$NO_RESTART" != "true" ]]; then
     run_step "Restarting ${SERVICE_NAME} service..." systemctl restart "${SERVICE_NAME}"
   fi
@@ -1764,6 +1962,7 @@ run_update() {
     return 1
   fi
   log "Update complete."
+  gp_warn_legacy_listen_host
   if systemctl is-active --quiet "${SERVICE_NAME}"; then
     log "Service status: active"
     return 0
@@ -1871,7 +2070,7 @@ run_admin() {
     if [[ -n "$current" ]]; then
       log "Admin user: ${current}"
     fi
-    log "A sign-in lockout clears when the service restarts, or after 10 minutes."
+    log "A sign-in lockout is stored in /etc/guest-portal/login-failures.json and clears after 10 minutes."
     log "UniFi settings, rooms, and guest visits stay in place."
     log ""
     log "  1) Set a new username and password"
@@ -1879,8 +2078,8 @@ run_admin() {
     log "  3) Restart the service to clear a sign-in lockout"
     log "  4) Back"
     log ""
-    local choice
-    read -r -p "Select [1-4]: " choice
+    local choice=""
+    gp_read_tty choice 0 "Select [1-4]: " || true
     case "$choice" in
       1)
         if prompt_new_admin_account; then
@@ -1981,8 +2180,8 @@ run_menu() {
     log "  6) Show status"
     log "  7) Exit"
     log ""
-    local choice
-    read -r -p "Select [1-7]: " choice
+    local choice=""
+    gp_read_tty choice 0 "Select [1-7]: " || true
     case "$choice" in
       1) run_update || true ;;
       2) run_update --dry-run || true ;;

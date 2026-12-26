@@ -46,9 +46,12 @@ If uploads are on a NAS, use the NAS backup tooling or snapshots for that share.
    pct push <ctid> ./guest-portal-config-backup.tgz /tmp/guest-portal-config-backup.tgz
    pct exec <ctid> -- tar -xzf /tmp/guest-portal-config-backup.tgz -C /
    ```
-3. Restore ownership:
+3. Restore ownership and secret-file modes:
    ```bash
    pct exec <ctid> -- chown -R guestportal:guestportal /etc/guest-portal
+   pct exec <ctid> -- chmod 700 /etc/guest-portal
+   pct exec <ctid> -- chmod 600 /etc/guest-portal/config.json /etc/guest-portal/storage.json /etc/guest-portal/sessions.json /etc/guest-portal/guest-tokens.json /etc/guest-portal/admin-sessions.json
+   pct exec <ctid> -- bash -c 'chmod 600 /etc/guest-portal/.smbcredentials /etc/guest-portal/setup-token /etc/guest-portal/cookie-secret 2>/dev/null || true'
    ```
 4. Restore local uploads if needed:
    ```bash

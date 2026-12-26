@@ -25,14 +25,40 @@ jobs:
 
   shell:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
       - name: Run shellcheck
-        run: shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/lib/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
+        run: timeout 120 shellcheck -x --source-path=SCRIPTDIR setup.sh setup-local.sh install.sh test-suite.sh scripts/*.sh scripts/lib/*.sh scripts/motd/guest-portal-motd scripts/motd/guest-portal-profile.sh
+      - name: Release tarball pin
+        run: |
+          pin="$(sed -n 's/^GP_TARBALL_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)"
+          if [[ -z "$pin" ]]; then
+            echo "install.sh is missing the release tarball SHA-256 pin"
+            exit 1
+          fi
+          for mask in 022 077; do
+            ( umask "$mask"; bash scripts/build-release-tarball.sh "/tmp/Guest-Portal-v1.5.0-${mask}.tar.gz" )
+            got="$(sha256sum "/tmp/Guest-Portal-v1.5.0-${mask}.tar.gz")"
+            got="${got%% *}"
+            if [[ "$got" != "$pin" ]]; then
+              echo "Release tarball SHA-256 ${got} under umask ${mask} does not match install.sh pin ${pin}"
+              exit 1
+            fi
+          done
+      - name: NAS quoting and control-character checks
+        run: timeout 60 bash scripts/test-nas-quoting.sh
+      - name: trustedProxy upgrade checks
+        run: timeout 120 bash scripts/test-trusted-proxy.sh
       - name: Run readout tests
-        run: bash scripts/test-readout.sh
+        run: timeout 180 bash scripts/test-readout.sh
 
   integration:
     runs-on: ubuntu-24.04
@@ -49,10 +75,12 @@ jobs:
           set -euo pipefail
           sudo mkdir -p /etc/guest-portal
           sudo chown "$(id -u):$(id -g)" /etc/guest-portal
+          chmod 700 /etc/guest-portal
           cp storage.template.json /etc/guest-portal/storage.json
           printf '%s\n' '{}' > /etc/guest-portal/sessions.json
           printf '%s\n' '{}' > /etc/guest-portal/guest-tokens.json
           printf '%s\n' '{}' > /etc/guest-portal/admin-sessions.json
+          chmod 600 /etc/guest-portal/*.json
           mkdir -p uploads
 
           ADMIN_USER="ciadmin"
@@ -63,13 +91,17 @@ jobs:
           node << 'NODE'
           const fs = require('fs');
           const bcrypt = require('bcrypt');
-          bcrypt.hash(process.env.ADMIN_PASS, 10).then((hash) => {
+          bcrypt.hash(process.env.ADMIN_PASS, 12).then((hash) => {
             fs.writeFileSync('/etc/guest-portal/config.json', JSON.stringify({
               adminUser: process.env.ADMIN_USER,
               adminHash: hash,
               uploadDir: '',
-              sessionExpirationMinutes: 10
-            }, null, 2));
+              sessionExpirationMinutes: 10,
+              listenHost: '127.0.0.1',
+              trustedProxy: 'loopback',
+              unifiTlsInsecure: false,
+              requireVerifiedUnifiClient: false
+            }, null, 2), { mode: 0o600 });
           }).catch((err) => {
             console.error(err);
             process.exit(1);

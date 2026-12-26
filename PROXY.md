@@ -13,7 +13,9 @@ Create a Proxy Host with these generic settings:
 - Forward Hostname / IP: the Guest Portal LXC IP
 - Forward Port: `3000`
 
-Nginx Proxy Manager forwards **`X-Forwarded-Proto`** and **`Host`** by default. Guest Portal trusts one hop from private-network proxies (`trust proxy`) so generated links and session cookies match the HTTPS hostname guests use. You usually do not need a custom header block for those two fields. If downloads or QR links ever show an `http://` origin while the page is `https://`, open **Deployment Status** in admin and confirm **HTTPS detected**; then verify NPM is proxying to port `3000` with HTTPS termination on the proxy host.
+New installs listen on `127.0.0.1` only. If Nginx Proxy Manager is on another host, set `listenHost` in `/etc/guest-portal/config.json` to the portal LXC address (example `192.0.2.10`) and set `trustedProxy` to the NPM address (example `192.0.2.8`), then restart `guest-portal`. Restrict TCP 3000 to that proxy.
+
+Nginx Proxy Manager forwards **`X-Forwarded-Proto`** and **`Host`** by default. The proxy must append to `X-Forwarded-For` (`proxy_add_x_forwarded_for`) and must not pass a client-supplied `X-Forwarded-For` value through unchanged, or the UniFi client IP match can be spoofed. Guest Portal trusts only the configured proxy hop (`trustedProxy`, default loopback) so generated links and session cookies match the HTTPS hostname guests use. Use the proxy address or a CIDR of `/16` or stricter for IPv4 and `/32` or stricter for IPv6. Catch-all ranges are refused, and an invalid stored value falls back to loopback-only. You usually do not need a custom header block for those two fields. If downloads or QR links ever show an `http://` origin while the page is `https://`, open **Deployment Status** in admin and confirm **HTTPS detected**; then verify NPM is proxying to port `3000` with HTTPS termination on the proxy host.
 - Cache Assets: off
 - Block Common Exploits: on
 - Websockets Support: on
@@ -49,7 +51,7 @@ Recommended flow:
 
 1. Public DNS provider proves domain ownership for certificates with DNS challenge.
 2. Internal DNS resolves `guestportal.example.com` to the NPM LXC address.
-3. NPM forwards to the Guest Portal LXC on port `3000`.
+3. NPM forwards to the Guest Portal listener on port `3000`. That listener is `127.0.0.1` when the proxy is on the same host, or the LXC address after `listenHost` is set for a remote proxy.
 4. UniFi guest VLAN firewall allows guests to reach DNS and DHCP, plus Nginx Proxy Manager on TCP 443 and 80. Home Assistant is published on that same proxy, so guests do not get a separate path to port 8123. See [UNIFI.md](UNIFI.md).
 
 ## Safety checklist

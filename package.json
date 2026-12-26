@@ -1,6 +1,6 @@
 {
   "name": "guest-portal",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "description": "Self-hosted guest Wi-Fi portal with photo uploads and Smart Home integration",
   "main": "server.js",
   "engines": {
@@ -16,8 +16,11 @@
     "smart-home"
   ],
   "license": "(PolyForm-Noncommercial-1.0.0 OR Commercial)",
+  "overrides": {
+    "minimatch": "11.0.27"
+  },
   "dependencies": {
-    "archiver": "^6.0.1",
+    "archiver": "^8.0.0",
     "basic-auth": "^2.0.1",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
