@@ -1,4 +1,41 @@
 const https = require('https');
+const tls = require('tls');
+
+let insecureTlsWarned = false;
+
+function normalizeFingerprint(raw) {
+  if (raw == null || String(raw).trim() === '') return '';
+  const compact = String(raw).trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+  if (compact.length !== 64) {
+    throw new Error('UniFi certificate fingerprint must be a SHA-256 hex value');
+  }
+  return compact;
+}
+
+function warnInsecureTls() {
+  if (insecureTlsWarned) return;
+  insecureTlsWarned = true;
+  console.warn('WARNING: UniFi TLS certificate verification is disabled (unifiTlsInsecure=true). Use this only for a self-signed console on a trusted LAN.');
+}
+
+function tlsRequestOptions({ tlsInsecure, tlsFingerprint }) {
+  if (tlsInsecure) {
+    warnInsecureTls();
+    return { rejectUnauthorized: false };
+  }
+  const options = { rejectUnauthorized: true };
+  const pinned = tlsFingerprint ? normalizeFingerprint(tlsFingerprint) : '';
+  if (pinned) {
+    options.checkServerIdentity = (hostname, cert) => {
+      const fingerprint = String(cert.fingerprint256 || '').toLowerCase().replace(/[^0-9a-f]/g, '');
+      if (fingerprint !== pinned) {
+        return new Error('UniFi certificate fingerprint does not match the pinned value');
+      }
+      return tls.checkServerIdentity(hostname, cert);
+    };
+  }
+  return options;
+}
 
 function normalizeMac(value) {
   if (typeof value !== 'string') return null;
@@ -65,8 +102,9 @@ function listFromBody(body) {
   return [];
 }
 
-function httpsRequest({ origin, path, method, headers, body, tlsInsecure }) {
+function httpsRequest({ origin, path, method, headers, body, tlsInsecure, tlsFingerprint }) {
   const target = new URL(origin + path);
+  const tlsOptions = tlsRequestOptions({ tlsInsecure, tlsFingerprint });
   return new Promise((resolve, reject) => {
     const req = https.request({
       protocol: target.protocol,
@@ -75,7 +113,7 @@ function httpsRequest({ origin, path, method, headers, body, tlsInsecure }) {
       path: `${target.pathname}${target.search}`,
       method,
       headers,
-      rejectUnauthorized: tlsInsecure === false
+      ...tlsOptions
     }, (res) => {
       let text = '';
       res.on('data', chunk => { text += chunk; });
@@ -87,7 +125,7 @@ function httpsRequest({ origin, path, method, headers, body, tlsInsecure }) {
   });
 }
 
-async function unifiRequest({ origin, apiKey, path, method, body, tlsInsecure, fetchImpl }) {
+async function unifiRequest({ origin, apiKey, path, method, body, tlsInsecure, tlsFingerprint, fetchImpl }) {
   const headers = {
     'X-API-KEY': apiKey,
     Accept: 'application/json',
@@ -112,7 +150,8 @@ async function unifiRequest({ origin, apiKey, path, method, body, tlsInsecure, f
       method,
       headers,
       body: payload,
-      tlsInsecure
+      tlsInsecure,
+      tlsFingerprint
     });
     status = response.status;
     text = response.text;
@@ -134,7 +173,7 @@ async function unifiRequest({ origin, apiKey, path, method, body, tlsInsecure, f
   return parsed;
 }
 
-async function resolveSiteId({ origin, apiKey, siteId, tlsInsecure, fetchImpl }) {
+async function resolveSiteId({ origin, apiKey, siteId, tlsInsecure, tlsFingerprint, fetchImpl }) {
   if (siteId) return siteId;
   const body = await unifiRequest({
     origin,
@@ -142,6 +181,7 @@ async function resolveSiteId({ origin, apiKey, siteId, tlsInsecure, fetchImpl })
     path: '/v1/sites?limit=25',
     method: 'GET',
     tlsInsecure,
+    tlsFingerprint,
     fetchImpl
   });
   const sites = listFromBody(body);
@@ -149,7 +189,7 @@ async function resolveSiteId({ origin, apiKey, siteId, tlsInsecure, fetchImpl })
   throw new Error('UniFi returned more than one site. Enter the site id in Admin Settings.');
 }
 
-async function readClientById({ origin, apiKey, siteId, clientId, tlsInsecure, fetchImpl }) {
+async function readClientById({ origin, apiKey, siteId, clientId, tlsInsecure, tlsFingerprint, fetchImpl }) {
   const id = normalizeClientId(clientId);
   if (!id) return null;
   try {
@@ -159,6 +199,7 @@ async function readClientById({ origin, apiKey, siteId, clientId, tlsInsecure, f
       path: `/v1/sites/${encodeURIComponent(siteId)}/clients/${encodeURIComponent(id)}`,
       method: 'GET',
       tlsInsecure,
+      tlsFingerprint,
       fetchImpl
     });
     return client && client.id ? client : null;
@@ -167,7 +208,7 @@ async function readClientById({ origin, apiKey, siteId, clientId, tlsInsecure, f
   }
 }
 
-async function findClientByMac({ origin, apiKey, siteId, clientMac, tlsInsecure, fetchImpl }) {
+async function findClientByMac({ origin, apiKey, siteId, clientMac, tlsInsecure, tlsFingerprint, fetchImpl }) {
   const candidates = [clientMac, clientMac.toUpperCase()];
   for (const macFilter of candidates) {
     const filter = encodeURIComponent(`macAddress.eq('${macFilter}')`);
@@ -177,6 +218,7 @@ async function findClientByMac({ origin, apiKey, siteId, clientMac, tlsInsecure,
       path: `/v1/sites/${encodeURIComponent(siteId)}/clients?limit=25&filter=${filter}`,
       method: 'GET',
       tlsInsecure,
+      tlsFingerprint,
       fetchImpl
     });
     const client = listFromBody(clientsBody).find(entry => normalizeMac(entry && entry.macAddress) === clientMac);
@@ -185,7 +227,7 @@ async function findClientByMac({ origin, apiKey, siteId, clientMac, tlsInsecure,
   return null;
 }
 
-async function findUnifiClient({ consoleUrl, apiKey, siteId, mac, clientId, tlsInsecure, fetchImpl }) {
+async function findUnifiClient({ consoleUrl, apiKey, siteId, mac, clientId, tlsInsecure, tlsFingerprint, fetchImpl }) {
   const origin = normalizeConsoleUrl(consoleUrl);
   const clientMac = normalizeMac(mac);
   if (!origin || !apiKey || !clientMac) {
@@ -196,6 +238,7 @@ async function findUnifiClient({ consoleUrl, apiKey, siteId, mac, clientId, tlsI
     apiKey,
     siteId: normalizeSiteId(siteId),
     tlsInsecure,
+    tlsFingerprint,
     fetchImpl
   });
   const byId = await readClientById({
@@ -204,6 +247,7 @@ async function findUnifiClient({ consoleUrl, apiKey, siteId, mac, clientId, tlsI
     siteId: resolvedSiteId,
     clientId,
     tlsInsecure,
+    tlsFingerprint,
     fetchImpl
   });
   if (byId) {
@@ -215,6 +259,7 @@ async function findUnifiClient({ consoleUrl, apiKey, siteId, mac, clientId, tlsI
     siteId: resolvedSiteId,
     clientMac,
     tlsInsecure,
+    tlsFingerprint,
     fetchImpl
   });
   return { origin, clientMac, siteId: resolvedSiteId, client };
@@ -251,6 +296,7 @@ async function authorizeUnifiGuest(options) {
       timeLimitMinutes
     },
     tlsInsecure: options.tlsInsecure,
+    tlsFingerprint: options.tlsFingerprint,
     fetchImpl: options.fetchImpl
   });
   return { ok: true, timeLimitMinutes, siteId: found.siteId, clientId: found.client.id };
@@ -269,6 +315,7 @@ async function unauthorizeUnifiGuest(options) {
     method: 'POST',
     body: { action: 'UNAUTHORIZE_GUEST_ACCESS' },
     tlsInsecure: options.tlsInsecure,
+    tlsFingerprint: options.tlsFingerprint,
     fetchImpl: options.fetchImpl
   });
   return { ok: true, state: 'unauthorized', siteId: found.siteId, clientId };
@@ -280,8 +327,11 @@ module.exports = {
   normalizeConsoleUrl,
   normalizeSiteId,
   normalizeApiKey,
+  normalizeFingerprint,
   minutesUntil,
+  tlsRequestOptions,
   authorizeUnifiGuest,
   unauthorizeUnifiGuest,
-  describeUnifiGuest
+  describeUnifiGuest,
+  findUnifiClient
 };

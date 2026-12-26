@@ -20,6 +20,9 @@
         <small>Minimum 8 characters</small>
         <label>Confirm Password:</label>
         <input type="password" id="setupPassConfirm" minlength="8" required />
+        <label>Install token:</label>
+        <input type="text" id="setupToken" autocomplete="off" />
+        <small>Required when this page is opened through the reverse proxy. The installer stores the token in <code>/etc/guest-portal/setup-token</code>.</small>
         <button type="submit">Create Admin Account</button>
       </form>
     </div>
@@ -263,13 +266,16 @@
         <h2>UniFi Internet</h2>
         <form id="unifiForm" class="admin-card">
           <label for="unifiConsoleUrl">Console URL</label>
-          <input type="text" id="unifiConsoleUrl" placeholder="https://192.168.1.1" autocomplete="off" />
+          <input type="text" id="unifiConsoleUrl" placeholder="https://192.0.2.1" autocomplete="off" />
           <label for="unifiSiteId">Site ID</label>
           <input type="text" id="unifiSiteId" placeholder="Leave blank when the console has one site" autocomplete="off" />
           <label for="unifiApiKey">API key</label>
           <input type="password" id="unifiApiKey" placeholder="Leave blank to keep the saved key" autocomplete="new-password" />
+          <label for="unifiTlsFingerprint">Certificate SHA-256 fingerprint (optional)</label>
+          <input type="text" id="unifiTlsFingerprint" placeholder="Pin the console certificate" autocomplete="off" />
+          <label><input type="checkbox" id="unifiTlsInsecure" /> Allow a self-signed UniFi certificate (insecure)</label>
           <p id="unifiKeyStatus" class="admin-help"></p>
-          <small>Use the local address you open to reach the UniFi console from the home LAN. Do not use the guest network gateway. Create the key on the console under Settings &gt; Control Plane &gt; Integrations. A key from unifi.ui.com does not work here. The key stays in the server config and is not shown again. The portal accepts the console's private certificate.</small>
+          <small>Use the local address you open to reach the UniFi console from the home LAN. Do not use the guest network gateway. Create the key on the console under Settings &gt; Control Plane &gt; Integrations. A key from unifi.ui.com does not work here. The key stays in the server config and is not shown again. TLS is verified by default. Enable the self-signed option only for a private console certificate, or pin the SHA-256 fingerprint.</small>
           <button type="submit">Save UniFi connection</button>
         </form>
         <h2>Session Settings</h2>
@@ -333,15 +339,26 @@
     }
 
     function escapeHtml(text) {
-      const div = document.createElement('div');
-      div.textContent = text;
-      return div.innerHTML;
+      return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function dashboardAnchor(url) {
-      if (!url || !/^https?:\/\//i.test(url)) return escapeHtml(url || 'No URL');
-      const safe = escapeHtml(url);
-      return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${safe}</a>`;
+      if (!url) return escapeHtml('No URL');
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return escapeHtml(url);
+        }
+        const safe = escapeHtml(parsed.toString());
+        return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${safe}</a>`;
+      } catch {
+        return escapeHtml(url);
+      }
     }
 
     function statusBadge(ok, label) {
@@ -449,7 +466,11 @@
         const res = await fetch('/admin-api/setup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password })
+          body: JSON.stringify({
+            username,
+            password,
+            setupToken: (document.getElementById('setupToken')?.value || '').trim()
+          })
         });
         if (res.ok) {
           const data = await res.json().catch(() => ({}));
@@ -1139,6 +1160,8 @@
         document.getElementById('unifiConsoleUrl').value = data.consoleUrl || '';
         document.getElementById('unifiSiteId').value = data.siteId || '';
         document.getElementById('unifiApiKey').value = '';
+        document.getElementById('unifiTlsFingerprint').value = data.tlsFingerprint || '';
+        document.getElementById('unifiTlsInsecure').checked = Boolean(data.tlsInsecure);
         document.getElementById('unifiKeyStatus').textContent = data.apiKeyConfigured
           ? 'An API key is saved on this server.'
           : 'No API key is saved yet.';
@@ -1153,7 +1176,9 @@
         body: JSON.stringify({
           consoleUrl: document.getElementById('unifiConsoleUrl').value.trim(),
           siteId: document.getElementById('unifiSiteId').value.trim(),
-          apiKey: document.getElementById('unifiApiKey').value
+          apiKey: document.getElementById('unifiApiKey').value,
+          tlsFingerprint: document.getElementById('unifiTlsFingerprint').value.trim(),
+          tlsInsecure: document.getElementById('unifiTlsInsecure').checked
         })
       });
       if (res.ok) {

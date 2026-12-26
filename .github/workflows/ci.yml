@@ -47,10 +47,12 @@ jobs:
           set -euo pipefail
           sudo mkdir -p /etc/guest-portal
           sudo chown "$(id -u):$(id -g)" /etc/guest-portal
+          chmod 700 /etc/guest-portal
           cp storage.template.json /etc/guest-portal/storage.json
           printf '%s\n' '{}' > /etc/guest-portal/sessions.json
           printf '%s\n' '{}' > /etc/guest-portal/guest-tokens.json
           printf '%s\n' '{}' > /etc/guest-portal/admin-sessions.json
+          chmod 600 /etc/guest-portal/*.json
           mkdir -p uploads
 
           ADMIN_USER="ciadmin"
@@ -61,13 +63,17 @@ jobs:
           node << 'NODE'
           const fs = require('fs');
           const bcrypt = require('bcrypt');
-          bcrypt.hash(process.env.ADMIN_PASS, 10).then((hash) => {
+          bcrypt.hash(process.env.ADMIN_PASS, 12).then((hash) => {
             fs.writeFileSync('/etc/guest-portal/config.json', JSON.stringify({
               adminUser: process.env.ADMIN_USER,
               adminHash: hash,
               uploadDir: '',
-              sessionExpirationMinutes: 10
-            }, null, 2));
+              sessionExpirationMinutes: 10,
+              listenHost: '127.0.0.1',
+              trustedProxy: 'loopback',
+              unifiTlsInsecure: false,
+              requireVerifiedUnifiClient: false
+            }, null, 2), { mode: 0o600 });
           }).catch((err) => {
             console.error(err);
             process.exit(1);

@@ -1,6 +1,6 @@
 const http = require('http');
 const assert = require('assert');
-const { authorizeUnifiGuest, unauthorizeUnifiGuest, describeUnifiGuest, normalizeMac, normalizeConsoleUrl } = require('../unifi-api');
+const { authorizeUnifiGuest, unauthorizeUnifiGuest, describeUnifiGuest, normalizeMac, normalizeConsoleUrl, tlsRequestOptions } = require('../unifi-api');
 
 function listen(handler) {
   const server = http.createServer(handler);
@@ -16,6 +16,8 @@ async function main() {
   assert.strictEqual(normalizeMac('not-a-mac'), null);
   assert.strictEqual(normalizeConsoleUrl('https://gw.example:8443/ignore'), 'https://gw.example:8443');
   assert.throws(() => normalizeConsoleUrl('http://gw.example'), /https/);
+  assert.strictEqual(tlsRequestOptions({}).rejectUnauthorized, true);
+  assert.strictEqual(tlsRequestOptions({ tlsInsecure: true }).rejectUnauthorized, false);
 
   const seen = [];
   const server = await listen((req, res) => {

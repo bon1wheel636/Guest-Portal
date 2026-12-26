@@ -72,7 +72,7 @@ test_version_files_match() {
   local pkg script
   pkg="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${WORKSPACE}/package.json" | head -n 1)"
   script="$(sed -n 's/^GUEST_PORTAL_VERSION="\([^"]*\)".*/\1/p' "$CLI" | head -n 1)"
-  assert_eq "package.json version is 1.4.2" "1.4.2" "$pkg"
+  assert_eq "package.json version is 1.5.0" "1.5.0" "$pkg"
   assert_eq "script fallback version matches package.json" "$pkg" "$script"
 }
 
@@ -84,7 +84,7 @@ test_help_and_version_without_root() {
   assert_contains "help lists status" "$help" "updateguest status"
   assert_not_contains "help does not re-exec sudo" "$help" "Re-running with sudo"
   version="$(bash "$CLI" --version)"
-  assert_contains "version prints the fallback" "$version" "updateguest 1.4.2"
+  assert_contains "version prints the fallback" "$version" "updateguest 1.5.0"
   assert_not_contains "version does not re-exec sudo" "$version" "Re-running with sudo"
 
   local app settings out

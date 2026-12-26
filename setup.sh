@@ -437,6 +437,7 @@ ExecStart=/usr/bin/env node server.js
 Restart=always
 RestartSec=5
 Environment=NODE_ENV=production
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -737,6 +738,10 @@ if [[ "$admin_choice" == "1" ]]; then
   while true; do
     read -r -sp "  Admin password: " ADMIN_PASS
     echo
+    if [[ ${#ADMIN_PASS} -lt 8 ]]; then
+      echo -e "${TAB}${RD}Password must be at least 8 characters. Try again.${CL}"
+      continue
+    fi
     read -r -sp "  Confirm password: " ADMIN_PASS_CONFIRM
     echo
     if [[ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]]; then
@@ -749,7 +754,7 @@ if [[ "$admin_choice" == "1" ]]; then
   ADMIN_PASS_B64=$(printf '%s' "$ADMIN_PASS" | base64 -w0)
   ADMIN_HASH=$(pct exec "$CT_ID" -- bash -c "
     export PASS_B64=$ADMIN_PASS_B64
-    node -e 'require(\"bcrypt\").hash(Buffer.from(process.env.PASS_B64,\"base64\").toString(),10).then(console.log)'
+    node -e 'require(\"bcrypt\").hash(Buffer.from(process.env.PASS_B64,\"base64\").toString(),12).then(console.log)'
   ")
   msg_ok "Admin credentials configured (${ADMIN_USER})"
 fi
@@ -757,7 +762,7 @@ fi
 # ─── Write Config Files ────────────────────────────────────────────────────
 
 msg_info "Writing configuration files"
-pct exec "$CT_ID" -- bash -c "mkdir -p /etc/guest-portal"
+pct exec "$CT_ID" -- bash -c "umask 077; mkdir -p /etc/guest-portal; chmod 700 /etc/guest-portal"
 
 # Build rooms JSON
 ROOMS_JSON=$(ROOM_DATA="$(printf '%s\n' "${ROOMS[@]}")" node -e "
@@ -772,12 +777,12 @@ if [[ -n "$ADMIN_HASH" ]]; then
 
   pct exec "$CT_ID" -- bash -c "
     export USER_B64=$ADMIN_USER_B64 HASH_B64=$ADMIN_HASH_B64
-    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var c=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,\"utf8\")):{};c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=15;fs.writeFileSync(path,JSON.stringify(c,null,2))'
+    node -e 'var fs=require(\"fs\");var path=\"/etc/guest-portal/config.json\";var c=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,\"utf8\")):{};c.adminUser=Buffer.from(process.env.USER_B64,\"base64\").toString();c.adminHash=Buffer.from(process.env.HASH_B64,\"base64\").toString();if(c.uploadDir===undefined)c.uploadDir=\"\";if(!c.sessionExpirationMinutes)c.sessionExpirationMinutes=10;if(!c.adminSessionTimeoutMinutes)c.adminSessionTimeoutMinutes=720;if(!c.listenHost)c.listenHost=\"127.0.0.1\";if(!c.trustedProxy)c.trustedProxy=\"loopback\";if(c.unifiTlsInsecure===undefined)c.unifiTlsInsecure=false;fs.writeFileSync(path,JSON.stringify(c,null,2),{mode:0o600})'
   "
 else
   pct exec "$CT_ID" -- bash -c "
     if [ ! -f /etc/guest-portal/config.json ]; then
-      node -e 'var fs=require(\"fs\");var c={adminUser:\"admin\",adminHash:\"<bcrypt_hash_placeholder>\",uploadDir:\"\",sessionExpirationMinutes:10,adminSessionTimeoutMinutes:15};fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2))'
+      node -e 'var fs=require(\"fs\");var c={adminUser:\"admin\",adminHash:\"<bcrypt_hash_placeholder>\",uploadDir:\"\",sessionExpirationMinutes:10,adminSessionTimeoutMinutes:720,listenHost:\"127.0.0.1\",trustedProxy:\"loopback\",unifiTlsInsecure:false,requireVerifiedUnifiClient:true};fs.writeFileSync(\"/etc/guest-portal/config.json\",JSON.stringify(c,null,2),{mode:0o600})'
     else
       echo 'Existing config.json found — skipping overwrite'
     fi
@@ -793,11 +798,21 @@ pct exec "$CT_ID" -- bash -c "
   fi
 "
 pct exec "$CT_ID" -- bash -c "
+  umask 077
   [ -f /etc/guest-portal/sessions.json ] || echo '{}' > /etc/guest-portal/sessions.json
   [ -f /etc/guest-portal/guest-tokens.json ] || echo '{}' > /etc/guest-portal/guest-tokens.json
+  chmod 700 /etc/guest-portal
+  chmod 600 /etc/guest-portal/*.json 2>/dev/null || true
+  if grep -q '<bcrypt_hash_placeholder>' /etc/guest-portal/config.json 2>/dev/null; then
+    [ -f /etc/guest-portal/setup-token ] || openssl rand -hex 24 > /etc/guest-portal/setup-token
+    chmod 600 /etc/guest-portal/setup-token
+  fi
   chown -R '${var_app_user}:${var_app_group}' /etc/guest-portal '${var_app_dir}/uploads'
 "
 msg_ok "Configuration files written"
+if pct exec "$CT_ID" -- test -f /etc/guest-portal/setup-token; then
+  echo -e "${INFO}${YW}Admin setup token is in the container at /etc/guest-portal/setup-token (mode 0600).${CL}"
+fi
 
 APP_UID=$(pct exec "$CT_ID" -- id -u "${var_app_user}" | tr -d '[:space:]')
 APP_GID=$(pct exec "$CT_ID" -- id -g "${var_app_user}" | tr -d '[:space:]')
@@ -820,6 +835,7 @@ ExecStart=/usr/bin/env node server.js
 Restart=always
 RestartSec=5
 Environment=NODE_ENV=production
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -873,13 +889,20 @@ case "$storage_choice" in
     nas_mount=${nas_mount:-/mnt/nas/guest-photos}
 
     msg_info "Installing NFS client and mounting share"
+    NAS_IP_B64=$(printf '%s' "$nas_ip" | base64 -w0)
+    NAS_EXPORT_B64=$(printf '%s' "$nas_export" | base64 -w0)
+    NAS_MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
     pct exec "$CT_ID" -- bash -c "
+      export NAS_IP_B64=$NAS_IP_B64 NAS_EXPORT_B64=$NAS_EXPORT_B64 NAS_MOUNT_B64=$NAS_MOUNT_B64
+      nas_ip=\$(printf '%s' \"\$NAS_IP_B64\" | base64 -d)
+      nas_export=\$(printf '%s' \"\$NAS_EXPORT_B64\" | base64 -d)
+      nas_mount=\$(printf '%s' \"\$NAS_MOUNT_B64\" | base64 -d)
       apt-get install -y nfs-common >/dev/null 2>&1 &&
-      mkdir -p '${nas_mount}' &&
-      mount -t nfs -o nosuid,nodev,noexec '${nas_ip}:${nas_export}' '${nas_mount}' &&
-      mkdir -p '${nas_mount}/backgrounds' &&
-      (chown -R '${var_app_user}:${var_app_group}' '${nas_mount}' 2>/dev/null || true) &&
-      echo '${nas_ip}:${nas_export} ${nas_mount} nfs defaults,_netdev,nosuid,nodev,noexec 0 0' >> /etc/fstab
+      mkdir -p \"\$nas_mount\" &&
+      mount -t nfs -o nosuid,nodev,noexec \"\${nas_ip}:\${nas_export}\" \"\$nas_mount\" &&
+      mkdir -p \"\$nas_mount/backgrounds\" &&
+      (chown -R '${var_app_user}:${var_app_group}' \"\$nas_mount\" 2>/dev/null || true) &&
+      echo \"\${nas_ip}:\${nas_export} \${nas_mount} nfs defaults,_netdev,nosuid,nodev,noexec 0 0\" >> /etc/fstab
     "
 
     if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
@@ -911,20 +934,26 @@ case "$storage_choice" in
     msg_info "Installing CIFS client and mounting share"
     SMB_USER_B64=$(printf '%s' "$smb_user" | base64 -w0)
     SMB_PASS_B64=$(printf '%s' "$smb_pass" | base64 -w0)
+    NAS_IP_B64=$(printf '%s' "$nas_ip" | base64 -w0)
+    SMB_SHARE_B64=$(printf '%s' "$smb_share" | base64 -w0)
+    NAS_MOUNT_B64=$(printf '%s' "$nas_mount" | base64 -w0)
 
     pct exec "$CT_ID" -- bash -c "
       apt-get install -y cifs-utils >/dev/null 2>&1 &&
-      mkdir -p '${nas_mount}' &&
-      export SMB_U_B64=$SMB_USER_B64 SMB_P_B64=$SMB_PASS_B64
+      export SMB_U_B64=$SMB_USER_B64 SMB_P_B64=$SMB_PASS_B64 NAS_IP_B64=$NAS_IP_B64 SMB_SHARE_B64=$SMB_SHARE_B64 NAS_MOUNT_B64=$NAS_MOUNT_B64
+      nas_ip=\$(printf '%s' \"\$NAS_IP_B64\" | base64 -d)
+      smb_share=\$(printf '%s' \"\$SMB_SHARE_B64\" | base64 -d)
+      nas_mount=\$(printf '%s' \"\$NAS_MOUNT_B64\" | base64 -d)
+      mkdir -p \"\$nas_mount\" &&
       node -e '
         var fs = require(\"fs\");
         var u = Buffer.from(process.env.SMB_U_B64, \"base64\").toString();
         var p = Buffer.from(process.env.SMB_P_B64, \"base64\").toString();
-        fs.writeFileSync(\"/etc/guest-portal/.smbcredentials\", \"username=\" + u + \"\npassword=\" + p + \"\n\", { mode: 0o600 });
+        fs.writeFileSync(\"/etc/guest-portal/.smbcredentials\", \"username=\" + u + \"\\npassword=\" + p + \"\\n\", { mode: 0o600 });
       ' &&
-      mount -t cifs '//${nas_ip}/${smb_share}' '${nas_mount}' -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec &&
-      mkdir -p '${nas_mount}/backgrounds' &&
-      echo '//${nas_ip}/${smb_share} ${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0' >> /etc/fstab
+      mount -t cifs \"//\${nas_ip}/\${smb_share}\" \"\$nas_mount\" -o credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec &&
+      mkdir -p \"\$nas_mount/backgrounds\" &&
+      echo \"//\${nas_ip}/\${smb_share} \${nas_mount} cifs credentials=/etc/guest-portal/.smbcredentials,uid=${APP_UID},gid=${APP_GID},file_mode=0660,dir_mode=0770,nosuid,nodev,noexec,_netdev 0 0\" >> /etc/fstab
     "
 
     if pct exec "$CT_ID" -- bash -c "mountpoint -q '${nas_mount}' && su -s /bin/sh -c 'test -w \"${nas_mount}\"' '${var_app_user}'" 2>/dev/null; then
@@ -973,6 +1002,22 @@ case "$storage_choice" in
 esac
 
 # ─── Reverse Proxy Setup ───────────────────────────────────────────────────
+
+# A reverse proxy on another host cannot reach a loopback-only listener.
+# Bind Node to the LXC address and trust only that proxy hop.
+gp_set_remote_proxy_listen() {
+  local listen_ip="$1"
+  local proxy_ip="$2"
+  local listen_b64 proxy_b64
+  listen_b64=$(printf '%s' "$listen_ip" | base64 -w0)
+  proxy_b64=$(printf '%s' "$proxy_ip" | base64 -w0)
+  pct exec "$CT_ID" -- bash -c "
+    export LISTEN_B64='$listen_b64' PROXY_B64='$proxy_b64'
+    node -e 'var fs=require(\"fs\");var p=\"/etc/guest-portal/config.json\";var c=JSON.parse(fs.readFileSync(p,\"utf8\"));c.listenHost=Buffer.from(process.env.LISTEN_B64,\"base64\").toString();var proxy=Buffer.from(process.env.PROXY_B64,\"base64\").toString();if(proxy)c.trustedProxy=proxy;fs.writeFileSync(p,JSON.stringify(c,null,2),{mode:0o600})'
+    chmod 600 /etc/guest-portal/config.json
+    systemctl restart guest-portal
+  "
+}
 
 # Detect container IP
 NODEJS_IP=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}')
@@ -1031,6 +1076,9 @@ case "$proxy_choice" in
     echo ""
     echo -e "${TAB}  See PROXY.md for split DNS, Cloudflare DNS challenge, and hardening notes."
     echo ""
+    read -r -p "  Nginx Proxy Manager IP (example 192.0.2.8, blank to keep loopback trust): " npm_ip
+    gp_set_remote_proxy_listen "$NODEJS_IP" "${npm_ip:-}"
+    echo -e "${INFO}${YW}Node now listens on ${NODEJS_IP}:3000 so the proxy can reach it. Restrict TCP 3000 to the proxy.${CL}"
     ;;
   2)
     echo ""
@@ -1090,6 +1138,8 @@ case "$proxy_choice" in
       rm -f "$NGINX_CONF_TMP"
       pct exec "$nginx_id" -- systemctl restart nginx
       msg_ok "NGINX configured and running"
+      nginx_lxc_ip=$(pct exec "$nginx_id" -- hostname -I 2>/dev/null | awk '{print $1}')
+      gp_set_remote_proxy_listen "$NODEJS_IP" "${nginx_lxc_ip:-}"
     else
       msg_info "No nginx config template found — generating basic config"
       pct exec "$nginx_id" -- bash -c "
@@ -1115,6 +1165,8 @@ NGINX
 systemctl restart nginx
 "
       msg_ok "Basic NGINX config deployed"
+      nginx_lxc_ip=$(pct exec "$nginx_id" -- hostname -I 2>/dev/null | awk '{print $1}')
+      gp_set_remote_proxy_listen "$NODEJS_IP" "${nginx_lxc_ip:-}"
     fi
 
     echo ""
@@ -1127,7 +1179,7 @@ systemctl restart nginx
     echo ""
     echo -e "${CM}${GN}Skipping reverse proxy setup${CL}"
     echo ""
-    echo -e "${INFO}${YW}Point your reverse proxy to: ${GN}http://${NODEJS_IP}:3000${CL}"
+    echo -e "${INFO}${YW}Node listens on 127.0.0.1:3000 by default. If the proxy is on another host, set listenHost in /etc/guest-portal/config.json to ${NODEJS_IP} and trustedProxy to the proxy address, then restart guest-portal.${CL}"
     echo -e "${TAB}  See PROXY.md and the example nginx config in the repo at:"
     echo -e "${TAB}  ${var_app_dir}/nginx/guestportal.conf"
     echo ""

@@ -16,7 +16,7 @@
         <p><a href="#already-registered" id="heroAlreadyRegistered">Already registered?</a></p>
         <p>Have a device link code?</p>
         <form id="heroCodeForm" class="hero-code-form">
-          <input type="text" id="heroSessionCode" placeholder="Enter Code" required />
+          <input type="text" id="heroSessionCode" placeholder="Enter Code" maxlength="32" autocomplete="off" required />
           <button type="submit">Link Device</button>
         </form>
       </div>
@@ -106,7 +106,7 @@
     <div id="linkCodeSection">
       <p>Have a device link code? Enter it to join an existing session:</p>
       <form id="codeForm">
-        <input type="text" id="sessionCode" placeholder="Enter Code" required />
+        <input type="text" id="sessionCode" placeholder="Enter Code" maxlength="32" autocomplete="off" required />
         <button type="submit">Link Device</button>
       </form>
     </div>
@@ -134,6 +134,22 @@
       params.delete('t');
       params.delete('ssid');
       params.delete('url');
+      const remaining = params.toString();
+      const next = window.location.pathname + (remaining ? `?${remaining}` : '') + window.location.hash;
+      window.history.replaceState(null, '', next);
+    })();
+
+    (function showUnifiLandingError() {
+      const params = new URLSearchParams(window.location.search);
+      const reason = params.get('unifiError');
+      if (!reason) return;
+      const message = reason === 'controller'
+        ? 'Guest Wi-Fi verification is unavailable. Ask your host to check the UniFi connection.'
+        : 'This phone is not on the guest network right now. Reconnect to guest Wi-Fi and try again.';
+      window.addEventListener('DOMContentLoaded', () => {
+        alert(message);
+      });
+      params.delete('unifiError');
       const remaining = params.toString();
       const next = window.location.pathname + (remaining ? `?${remaining}` : '') + window.location.hash;
       window.history.replaceState(null, '', next);
@@ -474,7 +490,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ clientMac })
         });
-        if (!res.ok) return false;
+        if (!res.ok) {
+          if (res.status === 503) {
+            alert(await res.text() || 'Guest Wi-Fi verification is unavailable. Ask your host to check the UniFi connection.');
+          }
+          return false;
+        }
         applyLinkedVisit(await res.json(), 'linked');
         return true;
       } catch (err) {

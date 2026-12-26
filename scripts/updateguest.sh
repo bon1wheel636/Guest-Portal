@@ -16,7 +16,7 @@ APP_USER="guestportal"
 APP_GROUP="guestportal"
 LEGACY_DIR="/root/guest-portal"
 SERVICE_NAME="guest-portal"
-GUEST_PORTAL_VERSION="1.4.2"
+GUEST_PORTAL_VERSION="1.5.0"
 # Directory containing this script. /usr/local/bin when the command is installed,
 # scripts/ when it is run from a checkout.
 GP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -445,8 +445,20 @@ gp_write_file_nofollow() {
 
 # settings.local is root-owned under /var/lib/guest-portal. Never chmod or
 # chown a copy that still sits in the service-owned checkout.
+gp_secure_config_permissions() {
+  mkdir -p "${CONFIG_DIR}"
+  chmod 700 "${CONFIG_DIR}" 2>/dev/null || true
+  local name
+  for name in config.json storage.json sessions.json guest-tokens.json admin-sessions.json setup-token cookie-secret .smbcredentials; do
+    if [[ -f "${CONFIG_DIR}/${name}" && ! -L "${CONFIG_DIR}/${name}" ]]; then
+      chmod 600 "${CONFIG_DIR}/${name}" 2>/dev/null || true
+    fi
+  done
+}
+
 gp_chown_app_tree() {
   chown -R "${APP_USER}:${APP_GROUP}" "${APP_PATH}" "${CONFIG_DIR}"
+  gp_secure_config_permissions
   gp_migrate_checkout_settings "${APP_PATH}" || true
   gp_migrate_checkout_settings "${LEGACY_DIR}" || true
 }
@@ -1560,7 +1572,7 @@ write_admin_account() {
     if (!config.sessionExpirationMinutes) config.sessionExpirationMinutes = 10;
     process.stdout.write(JSON.stringify(config, null, 2) + "\n");
   ')" || return 1
-  printf '%s' "$json" | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
+  printf '%s' "$json" | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
 }
 
 clear_admin_sessions() {
@@ -1570,7 +1582,7 @@ clear_admin_sessions() {
     log "Refusing to write ${path}: the path or its parent is a symlink."
     return 1
   fi
-  printf '%s\n' '{}' | gp_write_file_nofollow "$path" 644 "${APP_USER}:${APP_GROUP}"
+  printf '%s\n' '{}' | gp_write_file_nofollow "$path" 600 "${APP_USER}:${APP_GROUP}"
 }
 
 hash_admin_password() {
@@ -1592,7 +1604,7 @@ hash_admin_password() {
     # Single quotes keep the remote env expansions for the service-user shell.
     # shellcheck disable=SC2016
     ADMIN_PASS="$password" APP_PATH="$APP_PATH" NODE_BIN="$node_bin" run_as_app_user \
-      'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 10).then(function (h) { process.stdout.write(h); })"'
+      'cd / && exec env -i PATH="/usr/bin:/bin" HOME=/tmp NODE_OPTIONS= NODE_PATH= ADMIN_PASS="$ADMIN_PASS" APP_PATH="$APP_PATH" "$NODE_BIN" -e "require(process.env.APP_PATH + \"/node_modules/bcrypt\").hash(process.env.ADMIN_PASS, 12).then(function (h) { process.stdout.write(h); })"'
   )"
   if [[ ! "$hash" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
     log "Error: password hash was refused."

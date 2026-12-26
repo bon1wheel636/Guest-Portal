@@ -13,7 +13,8 @@ function createSerializedJsonSaver(filePath, label, getValue, writeFile = fs.pro
       .catch(() => {})
       .then(() => {
         const payload = JSON.stringify(getValue(), null, 2);
-        return writeFile(filePath, payload);
+        // Secret state files stay owner-only even if the process umask is wider.
+        return writeFile(filePath, payload, { mode: 0o600 });
       })
       .catch(err => {
         console.error(`Failed to save ${label}:`, err);

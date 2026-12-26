@@ -1,0 +1,89 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {
+  csvEscape,
+  validateEventName,
+  listenHostFromConfig,
+  trustProxySetting,
+  hostnameLooksBlocked,
+  signUnifiClientCookie,
+  verifyUnifiClientCookie,
+  tokensMatch,
+  corsOriginAllowed,
+  securityHeaders,
+  tightenSecretPermissions,
+  ensureSetupToken,
+  readSetupToken,
+  deleteSetupToken
+} = require('../security-helpers');
+const { tlsRequestOptions, normalizeFingerprint } = require('../unifi-api');
+
+function main() {
+  assert.strictEqual(csvEscape('=1+1'), "'=1+1");
+  assert.strictEqual(csvEscape('+cmd'), "'+cmd");
+  assert.strictEqual(csvEscape('hello'), 'hello');
+  assert.strictEqual(csvEscape('a,b'), '"a,b"');
+
+  assert.strictEqual(validateEventName('Birthday Party'), null);
+  assert.ok(validateEventName('<script>'));
+  assert.ok(validateEventName(''));
+
+  assert.strictEqual(listenHostFromConfig({}), '127.0.0.1');
+  assert.strictEqual(listenHostFromConfig({ listenHost: '192.0.2.10' }), '192.0.2.10');
+  assert.strictEqual(listenHostFromConfig({ adminHash: 'already-configured' }), '0.0.0.0');
+  assert.strictEqual(trustProxySetting({}), 'loopback');
+  assert.strictEqual(trustProxySetting({ trustedProxy: '192.0.2.8' }), '192.0.2.8');
+
+  assert.strictEqual(hostnameLooksBlocked('127.0.0.1'), true);
+  assert.strictEqual(hostnameLooksBlocked('localhost'), true);
+  assert.strictEqual(hostnameLooksBlocked('169.254.1.1'), true);
+  assert.strictEqual(hostnameLooksBlocked('hass.example'), false);
+
+  const secret = 'a'.repeat(64);
+  const cookie = signUnifiClientCookie(secret, 'aa:bb:cc:dd:ee:ff', Date.now() + 60000);
+  assert.strictEqual(verifyUnifiClientCookie(secret, cookie).mac, 'aa:bb:cc:dd:ee:ff');
+  assert.strictEqual(verifyUnifiClientCookie(secret, cookie + 'x'), null);
+  assert.strictEqual(verifyUnifiClientCookie('other', cookie), null);
+
+  assert.strictEqual(tokensMatch('abc', 'abc'), true);
+  assert.strictEqual(tokensMatch('abc', 'abd'), false);
+
+  assert.strictEqual(corsOriginAllowed('https://portal.example', 'https://portal.example'), true);
+  assert.strictEqual(corsOriginAllowed('https://evil.example', 'https://portal.example'), false);
+  assert.strictEqual(corsOriginAllowed('https://portal.example', ''), false);
+
+  const headers = securityHeaders({ secure: true });
+  assert.ok(headers['Content-Security-Policy'].includes("default-src 'self'"));
+  assert.ok(headers['Strict-Transport-Security']);
+  assert.ok(!securityHeaders({ secure: false })['Strict-Transport-Security']);
+
+  const verified = tlsRequestOptions({ tlsInsecure: false });
+  assert.strictEqual(verified.rejectUnauthorized, true);
+  const pinned = tlsRequestOptions({
+    tlsInsecure: false,
+    tlsFingerprint: 'aa'.repeat(32)
+  });
+  assert.strictEqual(typeof pinned.checkServerIdentity, 'function');
+  assert.throws(() => normalizeFingerprint('abcd'), /SHA-256/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-sec-'));
+  fs.writeFileSync(path.join(tmp, 'config.json'), '{}', { mode: 0o644 });
+  tightenSecretPermissions(tmp);
+  assert.strictEqual(fs.statSync(tmp).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(path.join(tmp, 'config.json')).mode & 0o777, 0o600);
+  const token = ensureSetupToken(tmp);
+  assert.ok(token.length >= 32);
+  assert.strictEqual(readSetupToken(tmp), token);
+  assert.strictEqual(fs.statSync(path.join(tmp, 'setup-token')).mode & 0o777, 0o600);
+  deleteSetupToken(tmp);
+  assert.strictEqual(readSetupToken(tmp), '');
+  fs.rmSync(tmp, { recursive: true, force: true });
+
+  console.log('security helpers ok');
+}
+
+main();

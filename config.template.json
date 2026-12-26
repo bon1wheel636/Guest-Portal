@@ -2,5 +2,10 @@
   "adminUser": "admin",
   "adminHash": "<bcrypt_hash_placeholder>",
   "uploadDir": "",
-  "sessionExpirationMinutes": 10
+  "sessionExpirationMinutes": 10,
+  "adminSessionTimeoutMinutes": 720,
+  "listenHost": "127.0.0.1",
+  "trustedProxy": "loopback",
+  "unifiTlsInsecure": false,
+  "requireVerifiedUnifiClient": false
 }

@@ -2,7 +2,9 @@
 # Guest Portal Proxmox installer bootstrap
 # No git required on the Proxmox host.
 #
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+#   curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+#   sha256sum -c install.sh.sha256
+#   bash install.sh
 #
 # Pin a branch or fork:
 #   GUEST_PORTAL_BRANCH=main bash -c "$(curl -fsSL .../install.sh)"

@@ -2,7 +2,7 @@
 
 A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides Smart Home access, secure photo uploads, and cross-device session continuity.
 
-[![Version](https://img.shields.io/badge/version-1.4.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -51,17 +51,19 @@ A self-hosted, mobile-friendly landing portal for guest Wi-Fi networks. Provides
 
 ### Proxmox production (no git on host)
 
-Run this in the **Proxmox host shell**. It downloads the installer with `curl`, creates the LXC, and configures Guest Portal inside the container:
+Download the tagged installer, verify the checksum, then run it in the **Proxmox host shell**. Replace the checksum with the value published for that tag if you are installing a later release:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/install.sh
+echo "9bb72fd1de9239b4fdacc51210637e1e3b258bcfbc01f5b44ed399c64334ed8d  install.sh" | sha256sum -c -
+bash install.sh
 ```
 
 Useful modes:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --dry-run
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/install.sh)" -- --update <ctid>
+bash install.sh --dry-run
+bash install.sh --update <ctid>
 ```
 
 See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside the container) and container minimums.
@@ -71,7 +73,9 @@ See [DEPLOY.md](DEPLOY.md) for the manual LXC path (`setup-container.sh` inside 
 Create a Debian 13 or 12 LXC (1 CPU, 512 MiB RAM, 4 GB disk), enter it as root, then:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/bon1wheel636/guest-portal/main/scripts/setup-container.sh)"
+curl -fsSLO https://raw.githubusercontent.com/bon1wheel636/guest-portal/v1.5.0/scripts/setup-container.sh
+echo "5f978f1ba1d6a4009a8d4b2d6091b8da2008719982ea16a7594ee718553d1313  setup-container.sh" | sha256sum -c -
+bash setup-container.sh
 ```
 
 ### Optional host git checkout
@@ -125,9 +129,12 @@ bash setup.sh
 - All admin API endpoints protected with bcrypt-authenticated HTTP Basic Auth
 - Cryptographically secure token generation (`crypto.randomBytes`)
 - `/admin.html` uses browser HTTP Basic Auth only (no duplicate login form)
-- Rate limiting on all routes (60 req/min)
+- Rate limiting on all routes (200 req/min)
+- Node listens on `127.0.0.1` by default. Set `listenHost` when the reverse proxy is on another host, and set `trustedProxy` to that proxy address
+- First-run admin setup requires the install token in `/etc/guest-portal/setup-token` unless the request is direct loopback on the box
 - Input validation prevents XSS and path traversal attacks
-- Guest uploads require an active guest token before files are accepted
+- Guest uploads require an active guest token in the `X-Guest-Token` header before files are accepted
+- When UniFi is configured, registration and resume require a controller-verified guest client
 - Guest uploads allow photos, videos, and PDFs only; scripts, archives, executables, and macro documents are rejected
 - Admin deployment status checks cover app health, upload storage writability, reverse proxy headers, and optional dashboard URL reachability
 - HTTPS reverse proxies: Guest Portal trusts one private-network proxy hop and keeps file download URLs same-origin relative paths so Chrome does not block mixed-content downloads; see [PROXY.md](PROXY.md)
@@ -189,7 +196,7 @@ bash setup-local.sh
 This interactive script prompts for admin credentials and creates the configuration files. It replaces `config.json`, so use it for a local checkout, not for the portal container.
 
 ### Option 3: First-Run Web Setup
-If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form where you can create the admin account directly in the browser.
+If no admin password is configured, visiting `/admin.html` will show an **Initial Admin Setup** form. Paste the token from `/etc/guest-portal/setup-token` when the page is opened through the reverse proxy. Direct loopback on the portal host can complete setup without pasting the token. The token file is mode 0600 and is deleted after the first successful setup.
 
 ## Admin commands
 

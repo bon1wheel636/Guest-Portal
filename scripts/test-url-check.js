@@ -46,33 +46,30 @@ async function main() {
   });
 
   const base = `http://127.0.0.1:${server.address().port}`;
-  const dashboard = await checkUrlReachability(`${base}/dashboard`);
-  assert.strictEqual(dashboard.reachable, true);
-  assert.strictEqual(dashboard.status, 200);
-  assert.strictEqual(dashboard.authRequired, false);
-  assert.ok(seen.some(entry => entry.url === '/dashboard' && entry.method === 'GET'));
-  assert.ok(!seen.some(entry => entry.method === 'HEAD'));
+  const blocked = await checkUrlReachability(`${base}/dashboard`, {
+    rooms: [{ dashboardUrl: `${base}/dashboard` }]
+  });
+  assert.strictEqual(blocked.reachable, false);
+  assert.match(blocked.error, /Loopback and link-local/);
 
-  const login = await checkUrlReachability(`${base}/login`);
-  assert.strictEqual(login.reachable, true);
-  assert.strictEqual(login.status, 401);
-  assert.strictEqual(login.authRequired, true);
-
-  const missing = await checkUrlReachability(`${base}/missing`);
-  assert.strictEqual(missing.reachable, false);
-  assert.strictEqual(missing.status, 404);
-
-  const method = await checkUrlReachability(`${base}/post-only`);
-  assert.strictEqual(method.reachable, false);
-  assert.strictEqual(method.status, 405);
-  assert.strictEqual(method.error, 'Method not allowed');
+  const allowed = new Set(['https://hass.example']);
+  const offList = await checkUrlReachability('https://evil.example/dash', { allowedOrigins: allowed });
+  assert.strictEqual(offList.reachable, false);
+  assert.match(offList.error, /allowlist/);
 
   const empty = await checkUrlReachability('');
   assert.strictEqual(empty.checked, false);
 
-  const badScheme = await checkUrlReachability('ftp://files.example/dash');
+  const badScheme = await checkUrlReachability('ftp://files.example/dash', {
+    rooms: [{ dashboardUrl: 'https://hass.example/dash' }]
+  });
   assert.strictEqual(badScheme.reachable, false);
   assert.match(badScheme.error, /http or https/);
+
+  const linkLocal = await checkUrlReachability('http://169.254.1.1/dash', {
+    rooms: [{ dashboardUrl: 'http://169.254.1.1/dash' }]
+  });
+  assert.strictEqual(linkLocal.reachable, false);
 
   await new Promise(resolve => server.close(resolve));
   console.log('url check ok');

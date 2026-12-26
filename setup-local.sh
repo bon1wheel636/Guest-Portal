@@ -38,6 +38,10 @@ while true; do
         echo "Password cannot be empty. Try again."
         continue
     fi
+    if [ "${#ADMIN_PASS}" -lt 8 ]; then
+        echo "Password must be at least 8 characters. Try again."
+        continue
+    fi
     read -r -sp "Confirm password: " ADMIN_PASS_CONFIRM
     echo
     if [ "$ADMIN_PASS" == "$ADMIN_PASS_CONFIRM" ]; then
@@ -49,17 +53,20 @@ done
 
 # Hash the password using bcrypt (pass via env var to prevent shell injection)
 echo "Hashing password..."
-ADMIN_HASH=$(ADMIN_PASS="$ADMIN_PASS" node -e "require('bcrypt').hash(process.env.ADMIN_PASS, 10).then(h => console.log(h))")
+ADMIN_HASH=$(ADMIN_PASS="$ADMIN_PASS" node -e "require('bcrypt').hash(process.env.ADMIN_PASS, 12).then(h => console.log(h))")
 
 # Create config directory
 CONFIG_DIR="/etc/guest-portal"
+umask 077
 if [ -w "/etc" ]; then
     mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
 else
     echo ""
     echo "Note: Cannot write to /etc. Using sudo..."
     sudo mkdir -p "$CONFIG_DIR"
     sudo chown "$(whoami)" "$CONFIG_DIR"
+    sudo chmod 700 "$CONFIG_DIR"
 fi
 
 # Create config.json (use node to safely serialize values into JSON)
@@ -71,10 +78,15 @@ ADMIN_USER="$ADMIN_USER" ADMIN_HASH="$ADMIN_HASH" node -e "
     adminHash: process.env.ADMIN_HASH,
     uploadDir: './uploads',
     sessionExpirationMinutes: 10,
-    adminSessionTimeoutMinutes: 15
+    adminSessionTimeoutMinutes: 720,
+    listenHost: '127.0.0.1',
+    trustedProxy: 'loopback',
+    unifiTlsInsecure: false,
+    requireVerifiedUnifiClient: false
   };
-  fs.writeFileSync('$CONFIG_DIR/config.json', JSON.stringify(config, null, 2));
+  fs.writeFileSync('$CONFIG_DIR/config.json', JSON.stringify(config, null, 2), { mode: 0o600 });
 "
+chmod 600 "$CONFIG_DIR/config.json" 2>/dev/null || sudo chmod 600 "$CONFIG_DIR/config.json"
 
 # Create storage.json if it doesn't exist
 if [ ! -f "$CONFIG_DIR/storage.json" ]; then
@@ -89,7 +101,9 @@ fi
 # Create sessions.json if it doesn't exist
 if [ ! -f "$CONFIG_DIR/sessions.json" ]; then
     echo "{}" > "$CONFIG_DIR/sessions.json"
+    chmod 600 "$CONFIG_DIR/sessions.json" 2>/dev/null || sudo chmod 600 "$CONFIG_DIR/sessions.json"
 fi
+chmod 600 "$CONFIG_DIR/storage.json" 2>/dev/null || true
 
 # Create uploads directory
 mkdir -p uploads

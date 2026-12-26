@@ -10,6 +10,55 @@ All notable changes to this project will be documented here.
 - GitHub Actions CI on pull requests and pushes to `main` (`.github/workflows/ci.yml`). The `node` job runs `npm test` on Node.js 20. The `shell` job runs shellcheck. The `integration` job runs `test-suite.sh` against a server started in the job with a throwaway admin account. The workflow grants `contents: read` and does not use secrets.
 - GitHub Actions in that workflow are pinned to full commit SHAs, with the version tag as a trailing comment. The shell job also runs shellcheck on `scripts/motd/guest-portal-motd` and `scripts/motd/guest-portal-profile.sh`.
 
+## [1.5.0] - 2026-12-26
+
+### Added
+- One-time admin setup token in `/etc/guest-portal/setup-token` (mode 0600). First-run web setup requires that token when the request arrives through the reverse proxy. Direct loopback setup on the box still works. The token is deleted after the first successful setup.
+- Configurable `listenHost` (new installs default to `127.0.0.1`) and `trustedProxy` (default `loopback`).
+- UniFi TLS certificate verification, optional SHA-256 fingerprint pinning, and an explicit `unifiTlsInsecure` opt-out for self-signed consoles.
+- Signed `unifiClient` cookie after `/guest/s/<site>/` so registration and resume never trust a JSON MAC alone.
+- Content Security Policy and related headers from Node for direct hits. Nginx remains the main source of HSTS and framing headers.
+- Node unit tests for security helpers, dashboard URL allowlisting, UniFi TLS defaults, and archiver zip output.
+
+### Changed
+- Guest registration and resume require a controller-verified UniFi client when UniFi is configured. A client-supplied MAC is rejected unless it matches the signed landing cookie and the controller currently lists that client. If the controller cannot be reached, the portal fails closed with a guest-facing message.
+- Overnight guest-type defaults no longer include Smart Home. An admin can turn it on per type.
+- New bcrypt hashes use cost 12. Existing hashes still verify.
+- `adminSessionTimeoutMinutes` now controls the admin session cookie lifetime (default 12 hours).
+- Device-link codes are 16 hex characters (8 random bytes) and stay single-use.
+- Guest upload auth accepts `X-Guest-Token` only.
+- CORS allows only the configured public portal origin.
+- Dashboard URL checks fetch only the configured Home Assistant origins or `dashboardUrlAllowlist`, and they refuse loopback and link-local addresses.
+- Event names are limited to letters, numbers, spaces, and basic punctuation. CSV export prefixes formula cells with `'`.
+- `archiver` is 8.x. Admin zip downloads still use the zip directory layout.
+- Rate limiting runs before JSON parsing, and JSON bodies are limited to 64kb.
+- README documents the 200 requests/minute limit that the code already used.
+- Secret files under `/etc/guest-portal` are created with umask 077, directory mode 0700, and file mode 0600. Updates repair existing modes.
+
+### Upgrade notes
+- **Listen address.** New installs write `listenHost: "127.0.0.1"`. A reverse proxy on another host cannot reach that listener. Set `listenHost` to the portal LXC address (example `192.0.2.10`) and `trustedProxy` to the proxy address (example `192.0.2.8`), then restart `guest-portal`. Restrict TCP 3000 to that proxy. Existing configs that never stored `listenHost` keep listening on every interface so a remote proxy does not go dark on update. Set `listenHost` when you are ready to lock that down.
+- **Trust proxy.** Unique-local addresses are no longer trusted automatically. If the proxy is not on loopback, set `trustedProxy` to that proxy address or HTTPS detection and Secure cookies will not see `X-Forwarded-Proto`.
+- **UniFi client verification.** After UniFi is configured, guests must land through `/guest/s/<site>/` so the portal can verify the phone with the controller. Registration that only posts a MAC is rejected. Resume fails closed if the controller is unreachable.
+- **UniFi TLS.** New installs verify the console certificate. Existing installs that already have `unifiConsoleUrl` and no `unifiTlsInsecure` keep skip-verify so a self-signed console still works. The process logs a warning while skip-verify is on. Turn verification on in Admin Settings after you pin the certificate or install a trusted cert.
+- **First-run setup.** Open `/admin.html` on the portal host, or paste the token from `/etc/guest-portal/setup-token`. The installer prints that path. Delete is automatic after setup succeeds.
+- **Overnight Smart Home.** Newly seeded overnight types start with Smart Home off. Existing saved guest types keep the permissions already stored.
+- **Uploads.** Guest pages send `X-Guest-Token`. Query-string `?token=` is rejected.
+- **Restore.** After extracting a config backup, `chmod 700 /etc/guest-portal` and `chmod 600` the secret files. See [BACKUP.md](BACKUP.md).
+- **Install.** Download the tagged `install.sh`, check its SHA-256, then run it. See the README.
+
+### Fixed
+- HTTP Basic Auth on admin APIs uses the same sign-in lockout as `/admin-api/login`.
+- Guest `POST /register` rejects a room that is not in `guestData.rooms`.
+- `POST /guest/link-code` uses `getGuestSession()`, so an expired stay cannot mint a code.
+- Legacy unauthenticated `POST /session` is removed.
+- Cookie `Secure` and generated origins use `req.secure`, trusted proxy data, and the stored public portal URL.
+- Admin background uploads check magic bytes, matching guest uploads.
+- Admin `escapeHtml` encodes `"` and `'`. Dashboard links are limited to `http` and `https`.
+- Installer password prompts require at least 8 characters.
+- NAS IP, share, and mount path are passed into `pct exec` as base64 or environment values.
+- SMB credential files are created with `install -m 600`.
+- `guest-portal.service` sets `UMask=0077`.
+
 ### Behavior change
 - Interactive prompts now use `read -r`, so backslashes in typed input (passwords included) are kept literally instead of being stripped.
 

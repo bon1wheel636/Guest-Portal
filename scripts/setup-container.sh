@@ -479,8 +479,9 @@ case "$storage_choice" in
     msg_info "Installing SMB client and mounting share"
     apt-get install -y cifs-utils >/dev/null 2>&1
     mkdir -p /etc/guest-portal
+    umask 077
+    install -m 600 /dev/null /etc/guest-portal/.smbcredentials
     printf '%s\n' "username=${nas_user}" "password=${nas_pass}" > /etc/guest-portal/.smbcredentials
-    chmod 600 /etc/guest-portal/.smbcredentials
     mkdir -p "${nas_mount}"
     mount -t cifs "//${nas_ip}/${nas_share}" "${nas_mount}" -o credentials=/etc/guest-portal/.smbcredentials,uid="$(id -u ${var_app_user})",gid="$(id -g ${var_app_user})",file_mode=0660,dir_mode=0770,nosuid,nodev,noexec
     mkdir -p "${nas_mount}/backgrounds"
