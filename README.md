@@ -74,7 +74,7 @@ bash install.sh --dry-run
 bash install.sh --update <ctid>
 ```
 
-`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer.
+`install.sh` downloads the pinned release asset `https://github.com/bon1wheel636/Guest-Portal/releases/download/v1.5.0/Guest-Portal-v1.5.0.tar.gz`, checks its SHA-256, and only then extracts it. That tarball is built by `scripts/build-release-tarball.sh` and excludes `install.sh`. The GitHub release must upload that exact file. The steps are in [RELEASING.md](RELEASING.md). It runs the extracted `setup.sh` with a clean environment and with stdin closed. Setup prompts read `/dev/tty`. If no terminal is available, setup continues on the non-interactive path. On a host that needs a proxy, set the proxy variables before starting the installer.
 
 ### Security notes
 

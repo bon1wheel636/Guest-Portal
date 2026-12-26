@@ -477,6 +477,44 @@ if [[ "$override_rc" -eq 0 || "$override_out" != *"Refusing GP_INSTALL_TARBALL"*
   fail=1
 fi
 rm -f "$fixture_setup" "$fixture_tar"
+# An exact ".." member must be refused before extract.
+dot_setup="$(mktemp)"
+cat > "$dot_setup" <<'EOF'
+#!/usr/bin/env bash
+printf 'DOTDOT_RAN\n'
+EOF
+dot_tar="$(mktemp)"
+DOT_SETUP="$dot_setup" DOT_TAR="$dot_tar" python3 - <<'PY'
+import os, tarfile
+setup = os.environ["DOT_SETUP"]
+dest = os.environ["DOT_TAR"]
+with tarfile.open(dest, "w:gz") as archive:
+    archive.add(setup, arcname="guest-portal-v1.5.0/setup.sh")
+    info = tarfile.TarInfo("..")
+    info.size = 0
+    archive.addfile(info)
+PY
+dot_hash="$(sha256sum -- "$dot_tar")"
+dot_hash="${dot_hash%% *}"
+dot_rc=0
+dot_out="$(GUEST_PORTAL_INSTALL_TEST=1 GP_INSTALL_TARBALL="$dot_tar" GP_INSTALL_TARBALL_SHA256="$dot_hash" bash "$install" --plain 2>&1)" || dot_rc=$?
+if [[ "$dot_rc" -eq 0 || "$dot_out" != *"unsafe path"* || "$dot_out" == *"DOTDOT_RAN"* ]]; then
+  note "FAIL exact .. tarball member was not refused: ${dot_out}"
+  fail=1
+fi
+rm -f "$dot_setup" "$dot_tar"
+# An imported builtin function must not leave the unset loop spinning.
+builtin_env="$(mktemp)"
+cat > "$builtin_env" <<'EOF'
+builtin() { return 0; }
+EOF
+builtin_rc=0
+builtin_out="$(timeout 10 env BASH_ENV="$builtin_env" bash "$install" --plain 2>&1)" || builtin_rc=$?
+if [[ "$builtin_rc" -eq 0 || "$builtin_rc" -eq 124 || "$builtin_out" != *"imported functions could not be cleared"* ]]; then
+  note "FAIL imported builtin function did not stop the unset loop: rc=${builtin_rc} ${builtin_out}"
+  fail=1
+fi
+rm -f "$builtin_env"
 
 # ERR trap from setup.sh must keep the original exit status.
 trap_src="$(awk '/^gp_readout_on_err\(\)/,/^gp_commit_pair\(\)/ {if ($0 ~ /^gp_commit_pair/) exit; print}' "$setup")"

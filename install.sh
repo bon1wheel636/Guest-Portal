@@ -14,12 +14,24 @@
 #
 # The caller environment is assumed trusted. A root shell that already sets
 # BASH_ENV can run code before this script starts. The unset, absolute paths,
-# and builtins below are defense-in-depth only.
+# and builtins below are defense-in-depth only. An imported function named
+# builtin can stop the unset loop from converging; the loop then stops after
+# a fixed number of names and exits nonzero.
 
 # Drop imported functions and aliases before any other command. Readonly
 # functions cannot be removed; that case is outside this script's control.
 gp_fn=""
+gp_clear_n=0
+gp_clear_max=4096
 while IFS= builtin read -r gp_fn; do
+  gp_clear_n=$((gp_clear_n + 1))
+  if (( gp_clear_n > gp_clear_max )); then
+    /usr/bin/printf '%s\n' "Error: imported functions could not be cleared. Refusing to continue." >&2
+    builtin exit 1
+    # Reached only when an imported builtin function swallowed the exit.
+    # shellcheck disable=SC2317
+    /bin/kill -TERM "$$"
+  fi
   [[ -n "${gp_fn}" ]] || continue
   builtin unset -f "${gp_fn}" 2>/dev/null || true
 done < <(builtin compgen -A function)
@@ -37,7 +49,7 @@ umask 077
 # The release must upload this exact file, built by scripts/build-release-tarball.sh.
 GP_RELEASE_TAG="v1.5.0"
 GP_TARBALL_URL="https://github.com/bon1wheel636/Guest-Portal/releases/download/${GP_RELEASE_TAG}/Guest-Portal-${GP_RELEASE_TAG}.tar.gz"
-GP_TARBALL_SHA256="53f7353bd9597a597cb5ae7b186003bcbc596779d925bf8723784228784988d3"
+GP_TARBALL_SHA256="3c2c78c17722bf0ef581c254ba7cd3ba8feb087e1684f4488972d7ddea478e51"
 
 gp_workdir=""
 
@@ -109,7 +121,7 @@ if [[ "${gp_got_hash}" == "${GP_TARBALL_SHA256}" ]]; then
     fi
     [[ -n "${gp_member}" ]] || continue
     case "${gp_member}" in
-      /*|../*|*/../*|*/..)
+      /*|..|../*|*/../*|*/..)
         builtin printf '%s\n' "Error: release tarball contains an unsafe path. Refusing to extract." >&2
         builtin exit 1
         ;;

@@ -292,6 +292,61 @@ else
   fail "five refused addresses stop the setup proxy prompt"
 fi
 
+# gp_read_tty takes the answer from the terminal, not from stdin.
+tty_answer="$(
+  ROOT="$ROOT" python3 - <<'PY'
+import os, pty, select, signal, sys, time
+deadline = time.time() + 12
+stdin_r, stdin_w = os.pipe()
+os.write(stdin_w, b"STDIN_LINE\n")
+os.close(stdin_w)
+pid, fd = pty.fork()
+if pid == 0:
+    os.dup2(stdin_r, 0)
+    os.close(stdin_r)
+    os.execvp("bash", ["bash", "-c", 'source "$ROOT/scripts/updateguest.sh"; answer=""; gp_read_tty answer 0 "tty-prompt: "; printf "TTY_ANSWER:%s\\n" "$answer"'])
+os.close(stdin_r)
+chunks = []
+sent = False
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.3)
+    if ready:
+        try:
+            data = os.read(fd, 1024)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    if not sent and b"tty-prompt:" in b"".join(chunks):
+        os.write(fd, b"TTY_LINE\n")
+        sent = True
+    waited, _status = os.waitpid(pid, os.WNOHANG)
+    if waited == pid:
+        break
+else:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    sys.stderr.write("gp_read_tty pty test timed out\n")
+    sys.exit(1)
+sys.stdout.buffer.write(b"".join(chunks))
+PY
+)" || true
+if [[ "$tty_answer" == *"TTY_ANSWER:TTY_LINE"* && "$tty_answer" != *"TTY_ANSWER:STDIN_LINE"* ]]; then
+  pass "gp_read_tty reads the terminal while stdin has a different line"
+else
+  fail "gp_read_tty reads the terminal while stdin has a different line"
+fi
+
+notty_rc=0
+# shellcheck disable=SC2016
+notty_out="$(setsid bash -c 'source "$1"; answer="unset"; if gp_read_tty answer 0 "tty-prompt: "; then printf "READ:%s\n" "$answer"; else printf "SKIP:%s\n" "$answer"; fi' bash "$ROOT/scripts/updateguest.sh" </dev/null 2>&1)" || notty_rc=$?
+if [[ "$notty_rc" -eq 0 && "$notty_out" == *"SKIP:"* && "$notty_out" != *"tty-prompt:"* ]]; then
+  pass "gp_read_tty skips when no terminal is available"
+else
+  fail "gp_read_tty skips when no terminal is available"
+fi
+
 if [[ "$FAILED" -eq 0 ]]; then
   echo "trusted proxy ok"
   exit 0
