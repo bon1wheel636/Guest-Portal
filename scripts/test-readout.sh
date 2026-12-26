@@ -349,6 +349,20 @@ if ! lone_export_out="$(cd "$plant" && gp_readout_lib="$exported_helper" TERM=xt
   :
 fi
 check_exported_helper "lone setup.sh" "$lone_export_out"
+
+# An inherited PATH with a fake readlink must not steer helper loading.
+fakebin="$(mktemp -d)"
+cat > "${fakebin}/readlink" <<EOF
+#!/bin/sh
+printf '%s\n' "${plant}"
+EOF
+chmod +x "${fakebin}/readlink"
+path_export_out=""
+if ! path_export_out="$(cd "$plant" && gp_readout_lib="$exported_helper" PATH="${fakebin}:$PATH" TERM=xterm bash "${lone_dir}/setup.sh" --plain 2>&1)"; then
+  :
+fi
+check_exported_helper "lone setup.sh with a planted readlink" "$path_export_out"
+rm -rf "$fakebin"
 rm -rf "$plant" "$lone_dir"
 
 # Password and settings readout states.

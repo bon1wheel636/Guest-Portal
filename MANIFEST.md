@@ -12,8 +12,8 @@ Files the admin command installs or reads for version 1.4.1. Sizes are bytes. SH
 | `scripts/setup-container.sh` | 19481 | `2bd86f9d59f410c75c0e6c8994c40ed9df3d1cfd92fde387ab8b3236b2813b45` |
 | `scripts/setup-prompts.sh` | 24404 | `6827ca14e80942b4d490b8057a46b85dd2613663f67c6e4599684f99e0c51125` |
 | `scripts/lib/readout.sh` | 18959 | `30becb82ee86e151e05038dee25f75eb8cc2ba9dba32f03cf0af365d9046fea4` |
-| `setup.sh` | 51206 | `7b864e278aedc30b130f2ecd208047af471b4006c76f012e9ddc2a938cd93bca` |
+| `setup.sh` | 51149 | `773a976bebe7af067243c4e4eb7150b1832c912e397fa65782c217528db71bb1` |
 | `settings.local.example` | 721 | `4abdfd9af5a9aee90a06e9f41412be0b56e31118c9073c8b4e5cb0360a0fdc92` |
 | `README.md` | 18281 | `352ae4b5bedaea8e52c9946569a54ae11d13e322dca3b4770cf75fc5fc4a41a4` |
-| `CHANGELOG.md` | 32232 | `88f70d398b923bc1ed4e2705f18a06d649ea4c18c45ed505df3943d9df86b484` |
+| `CHANGELOG.md` | 32489 | `8a9ea00cd6243888326146e57d21c654e29437c6041f7b4d8cb4429136bcb082` |
 | `DEPLOY.md` | 19114 | `9f633ad36c0a221d5769ec826381a9a1a3282459518127d2aaa3d0d51d1184b0` |

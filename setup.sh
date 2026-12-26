@@ -19,19 +19,11 @@ CM="${TAB}✔️${TAB}"
 CROSS="${TAB}✖${TAB}"
 INFO="${TAB}💡${TAB}"
 CONTAINERID="${TAB}🆔${TAB}"
-HOSTNAME_ICON="${TAB}🏠${TAB}"
-DISKSIZE="${TAB}💾${TAB}"
-CPUCORE="${TAB}🧠${TAB}"
-RAMSIZE="${TAB}🛠️${TAB}"
-BRIDGE_ICON="${TAB}🌉${TAB}"
-NETWORK="${TAB}📡${TAB}"
 GATEWAY="${TAB}🌐${TAB}"
 CREATING="${TAB}🚀${TAB}"
 STORAGE="${TAB}📸${TAB}"
 PROXY="${TAB}🔒${TAB}"
 
-msg_info() { echo -ne "${TAB}⏳${TAB}${YW}${1}...${CL}"; }
-msg_ok() { echo -e "\r${CM}${GN}${1}${CL}"; }
 msg_error() { echo -e "\r${CROSS}${RD}${1}${CL}" >&2; }
 
 DRY_RUN=false
@@ -195,12 +187,14 @@ resolve_script_dir() {
     /dev/fd/*|/proc/*/fd/*|/dev/stdin|-) return 1 ;;
   esac
   [[ -f "$source" ]] || return 1
-  real="$(readlink -f "$source" 2>/dev/null || true)"
+  # command -p uses the default PATH, so an inherited PATH or an exported
+  # readlink/dirname function cannot point this at another helper.
+  real="$(command -p readlink -f "$source" 2>/dev/null || true)"
   [[ -n "$real" && -f "$real" ]] || return 1
   case "$real" in
     /dev/fd/*|/proc/*/fd/*|/dev/stdin) return 1 ;;
   esac
-  dirname "$real"
+  command -p dirname "$real"
 }
 
 # Load the shared LXC build readout helper from the real directory that
@@ -210,9 +204,10 @@ resolve_script_dir() {
 # contain this file, and unverified remote code must not be sourced.
 # A piped or process-substituted setup.sh must use install.sh instead.
 gp_load_readout() {
-  local script_dir="" candidate="" gp_readout_lib=""
+  local gp_readout_lib=""
+  local script_dir="" candidate=""
   # Ignore an inherited gp_readout_lib. Only the helper next to this
-  # script may be sourced.
+  # script may be sourced. No other inherited variable chooses the path.
   if script_dir="$(resolve_script_dir)"; then
     candidate="${script_dir}/scripts/lib/readout.sh"
     if [[ -f "$candidate" && ! -L "$candidate" ]]; then
@@ -225,7 +220,7 @@ gp_load_readout() {
   fi
   # shellcheck source=scripts/lib/readout.sh
   # shellcheck disable=SC1091
-  source "$gp_readout_lib"
+  builtin source "$gp_readout_lib"
 }
 
 gp_enable_readout_messages() {
