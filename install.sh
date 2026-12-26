@@ -20,28 +20,17 @@
 # A mismatch or a missing manifest entry aborts. Unverified remote code
 # is not executed.
 
-# Drop inherited markers before anything else. A caller-supplied
-# GP_INSTALLER_CLEAN or GP_INSTALL_COPY is not proof of a clean re-exec.
-_gp_nonce_in="${GP_INSTALL_NONCE-}"
-_gp_dir_in="${GP_INSTALL_DIR-}"
-_gp_copy_in="${GP_INSTALL_COPY-}"
-_gp_funcs_in="$(declare -F)"
+# Inherited markers are not proof of a clean re-exec. The child ignores them.
 unset GP_INSTALLER_CLEAN GP_INSTALL_COPY GP_INSTALL_NONCE GP_INSTALL_DIR
+_gp_funcs_in="$(declare -F)"
+_gp_dir=""
+_gp_child=0
 
-gp_owned_mode() {
-  local path="$1" want_mode="$2" want_type="$3"
-  local uid mode
-  [[ -e "$path" && ! -L "$path" ]] || return 1
-  if [[ "$want_type" == dir ]]; then
-    [[ -d "$path" ]] || return 1
-  else
-    [[ -f "$path" ]] || return 1
-  fi
-  uid="$(/usr/bin/stat -c '%u' -- "$path")" || return 1
-  mode="$(/usr/bin/stat -c '%a' -- "$path")" || return 1
-  [[ "$uid" == "$(/usr/bin/id -u)" && "$mode" == "$want_mode" ]]
-}
-
+# A clean process is one whose exported environment is only the allowlist
+# below, with no BASH_ENV, no ENV, and no imported functions. The env -i
+# child sees that environment, so this check is idempotent: the child does
+# not start another re-exec, and a caller cannot skip the re-exec by setting
+# a marker.
 gp_env_allows_clean() {
   local name
   [[ -z "${BASH_ENV:-}" && -z "${ENV:-}" ]] || return 1
@@ -49,7 +38,6 @@ gp_env_allows_clean() {
   while IFS= read -r name; do
     case "$name" in
       PATH|HOME|TERM|LANG|USER|PWD|SHLVL|_|OLDPWD|SHELLOPTS|BASHOPTS) ;;
-      GP_INSTALL_NONCE|GP_INSTALL_DIR|GP_INSTALL_COPY) ;;
       GUEST_PORTAL_REPO|GUEST_PORTAL_BRANCH|GUEST_PORTAL_RAW_BASE) ;;
       GUEST_PORTAL_INSTALL_TEST|GUEST_PORTAL_TEST_DIR|NO_COLOR) ;;
       HTTPS_PROXY|HTTP_PROXY|NO_PROXY|https_proxy|http_proxy|no_proxy) ;;
@@ -58,71 +46,13 @@ gp_env_allows_clean() {
   done < <(compgen -e)
 }
 
-# The clean re-exec is accepted only when this process can verify the nonce
-# directory created by the parent. A matching directory is still refused when
-# the environment is not the one env -i passed through.
-gp_verify_clean_reexec() {
-  local nonce_file nonce_got
-  gp_env_allows_clean || return 1
-  [[ "$_gp_dir_in" =~ ^/tmp/guest-portal-install\.[A-Za-z0-9]{8}$ ]] || return 1
-  gp_owned_mode "$_gp_dir_in" 700 dir || return 1
-  nonce_file="${_gp_dir_in}/nonce"
-  gp_owned_mode "$nonce_file" 600 file || return 1
-  nonce_got="$(<"$nonce_file")"
-  nonce_got="${nonce_got//$'\n'/}"
-  [[ "$nonce_got" =~ ^[0-9a-f]{32}$ ]] || return 1
-  # The re-exec does not put the nonce on argv. The child reads it from the
-  # 0600 file. An inherited GP_INSTALL_NONCE is accepted only when it matches.
-  if [[ -n "$_gp_nonce_in" && "$nonce_got" != "$_gp_nonce_in" ]]; then
-    return 1
-  fi
-  if [[ -n "$_gp_copy_in" ]]; then
-    [[ "$_gp_copy_in" == "${_gp_dir_in}/install.sh" ]] || return 1
-    gp_owned_mode "$_gp_copy_in" 700 file || return 1
-  fi
-}
-
-gp_new_install_nonce() {
-  _gp_dir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
-  /bin/chmod 700 "$_gp_dir"
-  local nonce
-  nonce="$(/usr/bin/od -An -N16 -tx1 /dev/urandom)"
-  nonce="${nonce//[[:space:]]/}"
-  printf '%s\n' "$nonce" > "${_gp_dir}/nonce"
-  /bin/chmod 600 "${_gp_dir}/nonce"
-}
-
-_gp_verified=0
-if gp_verify_clean_reexec; then
-  _gp_verified=1
-  # Remove only the temp copy and nonce directory this installer created.
-  if [[ -n "$_gp_copy_in" && "$_gp_copy_in" == "${_gp_dir_in}/install.sh" ]]; then
-    /bin/rm -f -- "$_gp_copy_in"
-  fi
-  /bin/rm -f -- "${_gp_dir_in}/nonce"
-  /bin/rmdir -- "$_gp_dir_in" 2>/dev/null || true
-fi
-unset _gp_nonce_in _gp_copy_in
-if [[ "$_gp_verified" -eq 1 ]]; then
-  unset _gp_dir_in
-fi
-
-# Re-exec once with a minimal environment so BASH_ENV, imported functions,
-# and an inherited PATH cannot run ahead of the checks below.
-# bash -c "$(curl ...)" has no script file, so copy the -c text and re-exec that.
-if [[ "$_gp_verified" -ne 1 && -n "${BASH_EXECUTION_STRING:-}" ]]; then
-  gp_new_install_nonce
-  _gp_copy="${_gp_dir}/install.sh"
-  printf '%s\n' "$BASH_EXECUTION_STRING" > "$_gp_copy"
-  /bin/chmod 700 "$_gp_copy"
+gp_build_clean_env() {
   _gp_env=(
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
     HOME="${HOME:-/root}"
     TERM="${TERM:-dumb}"
     LANG="${LANG:-C.UTF-8}"
     USER="${USER:-root}"
-    GP_INSTALL_DIR="$_gp_dir"
-    GP_INSTALL_COPY="$_gp_copy"
   )
   [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
   [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
@@ -130,6 +60,7 @@ if [[ "$_gp_verified" -ne 1 && -n "${BASH_EXECUTION_STRING:-}" ]]; then
   [[ -n "${GUEST_PORTAL_INSTALL_TEST+x}" ]] && _gp_env+=("GUEST_PORTAL_INSTALL_TEST=${GUEST_PORTAL_INSTALL_TEST}")
   [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
   [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
+  # Brackets are literal here. A backslash-escaped ] ends the class in bash.
   _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
   for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
     if [[ -n "${!_gp_proxy+x}" ]]; then
@@ -140,45 +71,96 @@ if [[ "$_gp_verified" -ne 1 && -n "${BASH_EXECUTION_STRING:-}" ]]; then
       fi
     fi
   done
-  exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_copy" "$@"
-fi
+}
 
-if [[ "$_gp_verified" -ne 1 ]]; then
-  _gp_src="${BASH_SOURCE[0]:-}"
-  if [[ -n "$_gp_src" && -f "$_gp_src" ]]; then
-    case "$_gp_src" in
-      /dev/fd/*|/proc/*/fd/*|/dev/stdin) ;;
-      *)
-        gp_new_install_nonce
-        _gp_env=(
-          PATH=/usr/sbin:/usr/bin:/sbin:/bin
-          HOME="${HOME:-/root}"
-          TERM="${TERM:-dumb}"
-          LANG="${LANG:-C.UTF-8}"
-          USER="${USER:-root}"
-          GP_INSTALL_DIR="$_gp_dir"
-        )
-        [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
-        [[ -n "${GUEST_PORTAL_BRANCH+x}" ]] && _gp_env+=("GUEST_PORTAL_BRANCH=${GUEST_PORTAL_BRANCH}")
-        [[ -n "${GUEST_PORTAL_RAW_BASE+x}" ]] && _gp_env+=("GUEST_PORTAL_RAW_BASE=${GUEST_PORTAL_RAW_BASE}")
-        [[ -n "${GUEST_PORTAL_INSTALL_TEST+x}" ]] && _gp_env+=("GUEST_PORTAL_INSTALL_TEST=${GUEST_PORTAL_INSTALL_TEST}")
-        [[ -n "${GUEST_PORTAL_TEST_DIR+x}" ]] && _gp_env+=("GUEST_PORTAL_TEST_DIR=${GUEST_PORTAL_TEST_DIR}")
-        [[ -n "${NO_COLOR+x}" ]] && _gp_env+=("NO_COLOR=${NO_COLOR}")
-        # Brackets are literal here. A backslash-escaped ] ends the class in bash.
-        _gp_proxy_re='^[][A-Za-z0-9._:/@%,+-]+$'
-        for _gp_proxy in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
-          if [[ -n "${!_gp_proxy+x}" ]]; then
-            _gp_proxy_val="${!_gp_proxy}"
-            if [[ "$_gp_proxy_val" != *[$'\001'-$'\037'$'\177']* ]] \
-              && [[ "$_gp_proxy_val" =~ $_gp_proxy_re ]]; then
-              _gp_env+=("${_gp_proxy}=${_gp_proxy_val}")
-            fi
-          fi
-        done
-        exec /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$_gp_src" "$@"
-        ;;
-    esac
+# Only the parent removes the temp directory it created. The path stays in
+# this variable. It is not exported and it is not passed to the child.
+gp_cleanup_install_dir() {
+  if [[ -n "${_gp_dir}" && -d "${_gp_dir}" && ! -L "${_gp_dir}" ]]; then
+    /bin/rm -rf -- "${_gp_dir}"
   fi
+  _gp_dir=""
+}
+
+gp_stop_install_child() {
+  if [[ "${_gp_child}" -gt 0 ]]; then
+    kill -TERM "${_gp_child}" 2>/dev/null || true
+    wait "${_gp_child}" 2>/dev/null || true
+    _gp_child=0
+  fi
+}
+
+# Run the clean child without exec, wait for it, and return its status.
+# stdin, stdout, and stderr stay connected, so a terminal or a redirected
+# answer file still reaches setup.sh. curl | bash reads the script from the
+# pipe, which consumes that stdin. When this script itself came from stdin
+# and stdin is not a terminal, the child reads stdin from /dev/tty when that
+# device can be opened, so prompts still have a terminal.
+gp_run_clean_child() {
+  local script="$1"
+  local rc=0
+  shift
+  gp_build_clean_env
+  if [[ "${_gp_stdin_from_pipe:-0}" -eq 1 && ! -t 0 && -r /dev/tty ]]; then
+    /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$script" "$@" </dev/tty &
+  else
+    /usr/bin/env -i "${_gp_env[@]}" /bin/bash --noprofile --norc "$script" "$@" &
+  fi
+  _gp_child=$!
+  wait "${_gp_child}" || rc=$?
+  _gp_child=0
+  return "$rc"
+}
+
+if ! gp_env_allows_clean; then
+  trap 'gp_stop_install_child; gp_cleanup_install_dir' EXIT
+  trap 'gp_stop_install_child; gp_cleanup_install_dir; exit 130' INT
+  trap 'gp_stop_install_child; gp_cleanup_install_dir; exit 143' TERM
+
+  # bash -c "$(curl ...)" has no script file, so copy the -c text and run that.
+  if [[ -n "${BASH_EXECUTION_STRING:-}" ]]; then
+    _gp_dir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+    /bin/chmod 700 "$_gp_dir"
+    printf '%s\n' "$BASH_EXECUTION_STRING" > "${_gp_dir}/install.sh"
+    /bin/chmod 700 "${_gp_dir}/install.sh"
+    _gp_rc=0
+    # Run the copy by name from inside the temp directory so the directory
+    # path is not placed on the child's argument list. Stay in this shell so
+    # the INT trap can stop the child.
+    _gp_prev_pwd="$PWD"
+    cd "$_gp_dir" || exit 1
+    gp_run_clean_child install.sh "$@" || _gp_rc=$?
+    cd "$_gp_prev_pwd" || true
+    gp_cleanup_install_dir
+    trap - EXIT INT TERM
+    exit "$_gp_rc"
+  fi
+
+  _gp_src="${BASH_SOURCE[0]:-}"
+  _gp_stdin_from_pipe=0
+  case "$_gp_src" in
+    ""|/dev/fd/*|/proc/*/fd/*|/dev/stdin) _gp_stdin_from_pipe=1 ;;
+  esac
+  if [[ "$_gp_stdin_from_pipe" -eq 0 && -n "$_gp_src" && -f "$_gp_src" ]]; then
+    _gp_rc=0
+    gp_run_clean_child "$_gp_src" "$@" || _gp_rc=$?
+    trap - EXIT INT TERM
+    exit "$_gp_rc"
+  fi
+
+  # The pipe already supplied the script, so there is no file to re-exec.
+  # Drop imported functions here. If stdin is not a terminal, later prompts
+  # read from /dev/tty when that device can be opened.
+  if [[ -n "$_gp_funcs_in" ]]; then
+    while IFS= read -r _gp_fn; do
+      [[ -n "$_gp_fn" ]] || continue
+      unset -f "$_gp_fn" 2>/dev/null || true
+    done < <(builtin declare -F | while IFS= read -r _gp_decl; do printf '%s\n' "${_gp_decl##* }"; done)
+  fi
+  if [[ ! -t 0 && -r /dev/tty ]]; then
+    exec </dev/tty
+  fi
+  trap - EXIT INT TERM
 fi
 
 unset BASH_ENV ENV

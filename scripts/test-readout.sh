@@ -904,61 +904,110 @@ if [[ ! -f "$hard_target" || ! -f "$hard_copy" ]] || ! grep -qx 'keep-hard' "$ha
   fail=1
 fi
 rm -f "$hard_copy" "$hard_target"
-# A forged nonce directory must not skip the clean re-exec.
-make_nonce_dir() {
-  local dir nonce
-  dir="$(mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
-  chmod 700 "$dir"
-  nonce="$(od -An -N16 -tx1 /dev/urandom)"
-  nonce="${nonce//[[:space:]]/}"
-  printf '%s\n' "$nonce" > "${dir}/nonce"
-  chmod 600 "${dir}/nonce"
-  printf '%s\n' "$dir"
-}
-reject_nonce_dir() {
-  local label="$1" dir="$2"
-  shift 2
-  local rc=0 out=""
-  out="$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="${HOME:-/tmp}" TERM=dumb LANG=C.UTF-8 USER="$(id -un)" \
-    GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" BASH_ENV="$cbash_env" \
-    GP_INSTALL_DIR="$dir" "$@" bash "$install" --plain 2>&1)" || rc=$?
-  if [[ "$rc" -eq 0 || "$out" == *"PLANTED_VERIFY"* || "$out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
-    note "FAIL ${label} skipped the install.sh re-exec: ${out}"
+# A crafted, well-formed caller directory must survive, and each inherited
+# marker must still force the clean re-exec.
+caller_dir="$(mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+chmod 700 "$caller_dir"
+printf '%s\n' 0123456789abcdef0123456789abcdef > "${caller_dir}/nonce"
+chmod 600 "${caller_dir}/nonce"
+printf 'caller-copy\n' > "${caller_dir}/install.sh"
+chmod 700 "${caller_dir}/install.sh"
+for marker in GP_INSTALL_DIR GP_INSTALL_COPY GP_INSTALLER_CLEAN GP_INSTALL_NONCE; do
+  marker_rc=0
+  marker_out="$(
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="${HOME:-/tmp}" TERM=dumb LANG=C.UTF-8 USER="$(id -un)" \
+      GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" BASH_ENV="$cbash_env" \
+      "${marker}=caller" GP_INSTALL_DIR="$caller_dir" \
+      GP_INSTALL_COPY="${caller_dir}/install.sh" bash "$install" --plain 2>&1
+  )" || marker_rc=$?
+  if [[ "$marker_rc" -eq 0 || "$marker_out" == *"PLANTED_VERIFY"* || "$marker_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+    note "FAIL inherited ${marker} skipped the install.sh re-exec: ${marker_out}"
     fail=1
   fi
-  if [[ ! -d "$dir" ]]; then
-    note "FAIL ${label} removed a nonce directory it did not create"
+  if [[ ! -d "$caller_dir" || ! -f "${caller_dir}/nonce" || ! -f "${caller_dir}/install.sh" ]]; then
+    note "FAIL inherited ${marker} removed a caller-created install directory"
     fail=1
   fi
-  # Same forged directory, without BASH_ENV, must still be refused and left in place.
-  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="${HOME:-/tmp}" TERM=dumb LANG=C.UTF-8 USER="$(id -un)" \
-    GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" \
-    GP_INSTALL_DIR="$dir" "$@" bash "$install" --plain >/dev/null 2>&1 || true
-  if [[ ! -d "$dir" ]]; then
-    note "FAIL ${label} was accepted as a clean re-exec"
-    fail=1
-  fi
-}
-mismatch_dir="$(make_nonce_dir)"
-reject_nonce_dir "nonce mismatch" "$mismatch_dir" GP_INSTALL_NONCE=00000000000000000000000000000000
-rm -rf "$mismatch_dir"
-mode_dir="$(make_nonce_dir)"
-chmod 755 "$mode_dir"
-reject_nonce_dir "wrong nonce dir mode" "$mode_dir"
-rm -rf "$mode_dir"
-if sudo -n true 2>/dev/null; then
-  owner_dir="$(make_nonce_dir)"
-  sudo -n chown nobody:nogroup "$owner_dir" "${owner_dir}/nonce"
-  reject_nonce_dir "nonce dir owned by someone else" "$owner_dir"
-  sudo -n rm -rf "$owner_dir"
-else
-  note "FAIL cannot check a nonce dir owned by someone else"
+done
+rm -rf "$caller_dir"
+# The normal bash -c path reaches the checksum check without BASH_ENV.
+plain_c_rc=0
+plain_c_out="$(GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash -c "$(cat "$install")" --plain 2>&1)" || plain_c_rc=$?
+if [[ "$plain_c_rc" -eq 0 || "$plain_c_out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+  note "FAIL normal bash -c install.sh did not reach the checksum check: ${plain_c_out}"
   fail=1
 fi
-if grep -q 'GP_INSTALL_NONCE=' "$install"; then
-  note "FAIL install.sh still passes the nonce on the env -i command line"
+# The parent removes its bash -c temp directory after success, failure, and SIGINT.
+ok_serve="$(mktemp -d)"
+mkdir -p "${ok_serve}/scripts/lib"
+printf '#!/bin/bash\nexit 0\n' > "${ok_serve}/setup.sh"
+cp "$readout" "${ok_serve}/scripts/lib/readout.sh"
+python3 - "$ok_serve" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for rel in ("setup.sh", "scripts/lib/readout.sh"):
+    data = (root / rel).read_bytes()
+    rows.append(f"| `{rel}` | {len(data)} | `{hashlib.sha256(data).hexdigest()}` |")
+(root / "MANIFEST.md").write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
+)
+PY
+install_dirs() {
+  find /tmp -maxdepth 1 -type d -name 'guest-portal-install.*' -user "$(id -un)" | sort
+}
+before_dirs="$(install_dirs)"
+ok_rc=0
+GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$ok_serve" bash -c "$(cat "$install")" --plain >/dev/null 2>&1 || ok_rc=$?
+if [[ "$ok_rc" -ne 0 ]]; then
+  note "FAIL successful bash -c install.sh exited ${ok_rc}"
   fail=1
 fi
+if [[ "$(install_dirs)" != "$before_dirs" ]]; then
+  note "FAIL parent temp directory remained after a successful install"
+  fail=1
+fi
+GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash -c "$(cat "$install")" --plain >/dev/null 2>&1 || true
+if [[ "$(install_dirs)" != "$before_dirs" ]]; then
+  note "FAIL parent temp directory remained after a failed install"
+  fail=1
+fi
+sleep_serve="$(mktemp -d)"
+mkdir -p "${sleep_serve}/scripts/lib"
+printf '#!/bin/bash\nsleep 30\n' > "${sleep_serve}/setup.sh"
+cp "$readout" "${sleep_serve}/scripts/lib/readout.sh"
+python3 - "$sleep_serve" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for rel in ("setup.sh", "scripts/lib/readout.sh"):
+    data = (root / rel).read_bytes()
+    rows.append(f"| `{rel}` | {len(data)} | `{hashlib.sha256(data).hexdigest()}` |")
+(root / "MANIFEST.md").write_text(
+    "# test manifest\n\n| Path | Bytes | SHA-256 |\n| --- | ---: | --- |\n" + "\n".join(rows) + "\n"
+)
+PY
+GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$sleep_serve" bash -c "$(cat "$install")" --plain >/dev/null 2>&1 &
+sleep_pid=$!
+seen_dir=0
+for _ in $(seq 1 50); do
+  if [[ "$(install_dirs)" != "$before_dirs" ]]; then
+    seen_dir=1
+    break
+  fi
+  sleep 0.1
+done
+kill -INT "$sleep_pid" 2>/dev/null || true
+wait "$sleep_pid" 2>/dev/null || true
+if [[ "$seen_dir" -ne 1 ]]; then
+  note "FAIL bash -c install did not create a parent temp directory before SIGINT"
+  fail=1
+fi
+if [[ "$(install_dirs)" != "$before_dirs" ]]; then
+  note "FAIL parent temp directory remained after SIGINT"
+  fail=1
+fi
+rm -rf "$ok_serve" "$sleep_serve"
 rm -f "$outside_copy" "$cbash_env"
 rm -rf "$cserve"
 
