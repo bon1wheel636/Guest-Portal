@@ -882,6 +882,83 @@ if [[ ! -f "$outside_copy" ]] || ! grep -qx 'keep-me' "$outside_copy"; then
   note "FAIL inherited GP_INSTALL_COPY deleted an outside file"
   fail=1
 fi
+# A symlink copy must leave both the link and its target in place.
+symlink_target="$(mktemp)"
+symlink_copy="$(mktemp -u)"
+printf 'keep-link\n' > "$symlink_target"
+ln -s "$symlink_target" "$symlink_copy"
+GP_INSTALL_COPY="$symlink_copy" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash "$install" --plain >/dev/null 2>&1 || true
+if [[ ! -L "$symlink_copy" || ! -f "$symlink_target" ]] || ! grep -qx 'keep-link' "$symlink_target"; then
+  note "FAIL inherited GP_INSTALL_COPY symlink or its target was deleted"
+  fail=1
+fi
+rm -f "$symlink_copy" "$symlink_target"
+# A hard link to an outside file must leave that file unchanged.
+hard_target="$(mktemp)"
+hard_copy="$(mktemp -u)"
+printf 'keep-hard\n' > "$hard_target"
+ln "$hard_target" "$hard_copy"
+GP_INSTALL_COPY="$hard_copy" GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" bash "$install" --plain >/dev/null 2>&1 || true
+if [[ ! -f "$hard_target" || ! -f "$hard_copy" ]] || ! grep -qx 'keep-hard' "$hard_target"; then
+  note "FAIL inherited GP_INSTALL_COPY hard link changed the outside file"
+  fail=1
+fi
+rm -f "$hard_copy" "$hard_target"
+# A forged nonce directory must not skip the clean re-exec.
+make_nonce_dir() {
+  local dir nonce
+  dir="$(mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+  chmod 700 "$dir"
+  nonce="$(od -An -N16 -tx1 /dev/urandom)"
+  nonce="${nonce//[[:space:]]/}"
+  printf '%s\n' "$nonce" > "${dir}/nonce"
+  chmod 600 "${dir}/nonce"
+  printf '%s\n' "$dir"
+}
+reject_nonce_dir() {
+  local label="$1" dir="$2"
+  shift 2
+  local rc=0 out=""
+  out="$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="${HOME:-/tmp}" TERM=dumb LANG=C.UTF-8 USER="$(id -un)" \
+    GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" BASH_ENV="$cbash_env" \
+    GP_INSTALL_DIR="$dir" "$@" bash "$install" --plain 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 || "$out" == *"PLANTED_VERIFY"* || "$out" != *"SHA-256 does not match MANIFEST.md"* ]]; then
+    note "FAIL ${label} skipped the install.sh re-exec: ${out}"
+    fail=1
+  fi
+  if [[ ! -d "$dir" ]]; then
+    note "FAIL ${label} removed a nonce directory it did not create"
+    fail=1
+  fi
+  # Same forged directory, without BASH_ENV, must still be refused and left in place.
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="${HOME:-/tmp}" TERM=dumb LANG=C.UTF-8 USER="$(id -un)" \
+    GUEST_PORTAL_INSTALL_TEST=1 GUEST_PORTAL_TEST_DIR="$cserve" \
+    GP_INSTALL_DIR="$dir" "$@" bash "$install" --plain >/dev/null 2>&1 || true
+  if [[ ! -d "$dir" ]]; then
+    note "FAIL ${label} was accepted as a clean re-exec"
+    fail=1
+  fi
+}
+mismatch_dir="$(make_nonce_dir)"
+reject_nonce_dir "nonce mismatch" "$mismatch_dir" GP_INSTALL_NONCE=00000000000000000000000000000000
+rm -rf "$mismatch_dir"
+mode_dir="$(make_nonce_dir)"
+chmod 755 "$mode_dir"
+reject_nonce_dir "wrong nonce dir mode" "$mode_dir"
+rm -rf "$mode_dir"
+if sudo -n true 2>/dev/null; then
+  owner_dir="$(make_nonce_dir)"
+  sudo -n chown nobody:nogroup "$owner_dir" "${owner_dir}/nonce"
+  reject_nonce_dir "nonce dir owned by someone else" "$owner_dir"
+  sudo -n rm -rf "$owner_dir"
+else
+  note "FAIL cannot check a nonce dir owned by someone else"
+  fail=1
+fi
+if grep -q 'GP_INSTALL_NONCE=' "$install"; then
+  note "FAIL install.sh still passes the nonce on the env -i command line"
+  fail=1
+fi
 rm -f "$outside_copy" "$cbash_env"
 rm -rf "$cserve"
 

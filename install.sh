@@ -64,14 +64,18 @@ gp_env_allows_clean() {
 gp_verify_clean_reexec() {
   local nonce_file nonce_got
   gp_env_allows_clean || return 1
-  [[ "$_gp_nonce_in" =~ ^[0-9a-f]{32}$ ]] || return 1
   [[ "$_gp_dir_in" =~ ^/tmp/guest-portal-install\.[A-Za-z0-9]{8}$ ]] || return 1
   gp_owned_mode "$_gp_dir_in" 700 dir || return 1
   nonce_file="${_gp_dir_in}/nonce"
   gp_owned_mode "$nonce_file" 600 file || return 1
   nonce_got="$(<"$nonce_file")"
   nonce_got="${nonce_got//$'\n'/}"
-  [[ "$nonce_got" == "$_gp_nonce_in" ]] || return 1
+  [[ "$nonce_got" =~ ^[0-9a-f]{32}$ ]] || return 1
+  # The re-exec does not put the nonce on argv. The child reads it from the
+  # 0600 file. An inherited GP_INSTALL_NONCE is accepted only when it matches.
+  if [[ -n "$_gp_nonce_in" && "$nonce_got" != "$_gp_nonce_in" ]]; then
+    return 1
+  fi
   if [[ -n "$_gp_copy_in" ]]; then
     [[ "$_gp_copy_in" == "${_gp_dir_in}/install.sh" ]] || return 1
     gp_owned_mode "$_gp_copy_in" 700 file || return 1
@@ -81,9 +85,10 @@ gp_verify_clean_reexec() {
 gp_new_install_nonce() {
   _gp_dir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
   /bin/chmod 700 "$_gp_dir"
-  _gp_nonce="$(/usr/bin/od -An -N16 -tx1 /dev/urandom)"
-  _gp_nonce="${_gp_nonce//[[:space:]]/}"
-  printf '%s\n' "$_gp_nonce" > "${_gp_dir}/nonce"
+  local nonce
+  nonce="$(/usr/bin/od -An -N16 -tx1 /dev/urandom)"
+  nonce="${nonce//[[:space:]]/}"
+  printf '%s\n' "$nonce" > "${_gp_dir}/nonce"
   /bin/chmod 600 "${_gp_dir}/nonce"
 }
 
@@ -116,7 +121,6 @@ if [[ "$_gp_verified" -ne 1 && -n "${BASH_EXECUTION_STRING:-}" ]]; then
     TERM="${TERM:-dumb}"
     LANG="${LANG:-C.UTF-8}"
     USER="${USER:-root}"
-    GP_INSTALL_NONCE="$_gp_nonce"
     GP_INSTALL_DIR="$_gp_dir"
     GP_INSTALL_COPY="$_gp_copy"
   )
@@ -152,7 +156,6 @@ if [[ "$_gp_verified" -ne 1 ]]; then
           TERM="${TERM:-dumb}"
           LANG="${LANG:-C.UTF-8}"
           USER="${USER:-root}"
-          GP_INSTALL_NONCE="$_gp_nonce"
           GP_INSTALL_DIR="$_gp_dir"
         )
         [[ -n "${GUEST_PORTAL_REPO+x}" ]] && _gp_env+=("GUEST_PORTAL_REPO=${GUEST_PORTAL_REPO}")
