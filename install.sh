@@ -110,11 +110,13 @@ if [[ -n "${GP_TARBALL_URL}" && ! -x /usr/bin/curl ]]; then
   builtin exit 1
 fi
 
-gp_workdir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
-/usr/bin/chmod 700 "${gp_workdir}"
+# Install cleanup before mktemp. The directory is visible as soon as it is
+# created, and a signal in that gap must not leave it behind.
 trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""' EXIT
 trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""; builtin exit 130' INT
 trap 'if [[ -n "${gp_workdir}" && -d "${gp_workdir}" && ! -L "${gp_workdir}" ]]; then /usr/bin/rm -rf -- "${gp_workdir}"; fi; gp_workdir=""; builtin exit 143' TERM
+gp_workdir="$(/usr/bin/mktemp -d /tmp/guest-portal-install.XXXXXXXX)"
+/usr/bin/chmod 700 "${gp_workdir}"
 
 gp_tarball="${gp_workdir}/release.tar.gz"
 if [[ -n "${GP_INSTALL_TARBALL:-}" && "${GUEST_PORTAL_INSTALL_TEST:-}" == "1" ]]; then
